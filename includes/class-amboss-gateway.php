@@ -95,6 +95,13 @@ class Amboss_Gateway extends WC_Payment_Gateway {
 				),
 				'description'       => __( 'Optional. Customers who pay with Amboss get this percentage off the products. Shipping is not discounted. Set 0 for no discount.', 'amboss-payments' ),
 			),
+			Amboss_Agent_Settings::OPTION => array(
+				'title'       => __( 'AI agents', 'amboss-payments' ),
+				'type'        => 'checkbox',
+				'label'       => __( 'Let AI agents buy from this store', 'amboss-payments' ),
+				'default'     => 'no',
+				'description' => __( 'Optional. Lets an AI agent list products and pay with Lightning (L402). Uses the API key, wallet, and webhook on this page. No extra key to paste.', 'amboss-payments' ),
+			),
 			'api_key'                     => array(
 				'title'       => __( 'API key', 'amboss-payments' ),
 				'type'        => 'password',
@@ -147,6 +154,9 @@ class Amboss_Gateway extends WC_Payment_Gateway {
 
 	public function process_admin_options(): bool {
 		$saved = parent::process_admin_options();
+		if ( class_exists( 'Amboss_Agent' ) ) {
+			Amboss_Agent::on_settings_saved( 'yes' === $this->get_option( Amboss_Agent_Settings::OPTION ) );
+		}
 		delete_option( self::OPTION_WALLET_ASSET );
 		delete_option( self::OPTION_ENVIRONMENT_ID );
 
@@ -240,6 +250,96 @@ class Amboss_Gateway extends WC_Payment_Gateway {
 
 	public function webhook_secret(): string {
 		return (string) $this->get_option( 'webhook_secret' );
+	}
+
+	/**
+	 * Lightning invoice for the order's current total.
+	 *
+	 * Uses the same amount rules as process_payment(): a stablecoin wallet is
+	 * charged the exact total in base units, and a BTC wallet is priced by
+	 * Amboss from the fiat total. The hosted checkout redirect is left off so
+	 * the response is a BOLT11 invoice.
+	 *
+	 * @return array{id: string, payment_request: string, payment_hash: string, minor_amount: string, precision: int, symbol: string, expires_at: string}
+	 */
+	public function create_agent_invoice( WC_Order $order, string $idempotency_key, int $expires_in_seconds ): array {
+		if ( '' === $idempotency_key || strlen( $idempotency_key ) > 255 ) {
+			throw new InvalidArgumentException( 'Idempotency key must be 1 to 255 characters.' );
+		}
+		if ( $expires_in_seconds < 1 ) {
+			throw new InvalidArgumentException( 'Invoice expiry must be at least one second.' );
+		}
+		if ( ! $this->is_usd_store() ) {
+			throw new RuntimeException( 'Agent checkout requires a USD store.' );
+		}
+		if ( ! $this->is_configured() ) {
+			throw new RuntimeException( 'Amboss Payments is not configured.' );
+		}
+
+		$this->ensure_wallet_asset();
+		$asset = $this->wallet_asset();
+		if ( null === $asset || ! self::accepts_asset( $asset ) ) {
+			throw new RuntimeException( 'This wallet cannot take payments in a USD store.' );
+		}
+
+		$total       = wc_format_decimal( $order->get_total(), 2 );
+		$input       = $this->amount_input( $total, $order->get_currency() );
+		$sent_expiry = isset( $input['expires_in_seconds'] ) ? (int) $input['expires_in_seconds'] : $expires_in_seconds;
+		if ( ! isset( $input['expires_in_seconds'] ) ) {
+			$input['expires_in_seconds'] = $expires_in_seconds;
+		}
+
+		$input += array(
+			'wallet_id'       => $this->get_option( 'wallet_id' ),
+			/* translators: 1: store name, 2: order number */
+			'description'     => sprintf( __( '%1$s - Order #%2$s', 'amboss-payments' ), wp_specialchars_decode( get_bloginfo( 'name' ), ENT_QUOTES ), $order->get_order_number() ),
+			'idempotency_key' => $idempotency_key,
+			'metadata'        => wp_json_encode(
+				array(
+					'wc_order_id' => $order->get_id(),
+					'source'      => 'agent',
+				)
+			),
+		);
+
+		$transaction = $this->client()->create_invoice( $input );
+		if ( ! is_array( $transaction ) ) {
+			throw new RuntimeException( 'Amboss did not return an invoice.' );
+		}
+		$payment_request = (string) ( $transaction['payment_request'] ?? '' );
+		$payment_hash    = strtolower( (string) ( $transaction['payment_hash'] ?? '' ) );
+		$transaction_id  = (string) ( $transaction['id'] ?? '' );
+		if ( '' === $transaction_id || '' === $payment_request || ! preg_match( '/^[0-9a-f]{64}$/', $payment_hash ) ) {
+			throw new RuntimeException( 'Amboss returned an incomplete invoice.' );
+		}
+
+		if ( isset( $input['amount'] ) ) {
+			$minor     = (string) $input['amount'];
+			$precision = (int) $asset['precision'];
+			$returned  = (string) ( $transaction['amount']['full_amount'] ?? '' );
+			if ( '' !== $returned && ( strlen( $returned ) !== strlen( $minor ) || ! hash_equals( $minor, $returned ) ) ) {
+				throw new RuntimeException( 'Amboss invoiced a different amount than the order total.' );
+			}
+		} else {
+			// The BOLT11 is priced in sats. Bind the token to the USD total.
+			$minor     = self::to_base_units( $total, 2 );
+			$precision = 2;
+		}
+
+		$expires_at = $transaction['expires_at'] ?? null;
+		if ( ! is_string( $expires_at ) || '' === $expires_at ) {
+			$expires_at = gmdate( 'c', time() + $sent_expiry );
+		}
+
+		return array(
+			'id'              => $transaction_id,
+			'payment_request' => $payment_request,
+			'payment_hash'    => $payment_hash,
+			'minor_amount'    => $minor,
+			'precision'       => $precision,
+			'symbol'          => (string) $asset['symbol'],
+			'expires_at'      => $expires_at,
+		);
 	}
 
 	protected function payment_title(): string {
@@ -411,6 +511,14 @@ class Amboss_Gateway extends WC_Payment_Gateway {
 	private function wallet_asset(): ?array {
 		$asset = get_option( self::OPTION_WALLET_ASSET );
 		return is_array( $asset ) ? $asset : null;
+	}
+
+	private function ensure_wallet_asset(): void {
+		if ( null !== $this->wallet_asset() ) {
+			return;
+		}
+		$wallet = $this->client()->get_wallet( $this->get_option( 'wallet_id' ) );
+		update_option( self::OPTION_WALLET_ASSET, $wallet['asset'], false );
 	}
 
 	private function client(): Amboss_Client {

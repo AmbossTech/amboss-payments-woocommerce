@@ -83,6 +83,36 @@ For a USD stablecoin wallet, the plugin sends the exact order total in the asset
 | -------------- | -------------------------------------------------- |
 | USD            | BTC, any USD stablecoin (symbol starts with `USD`) |
 
+## AI agent checkout
+
+Turn on **Let AI agents buy from this store** on the Bitcoin Lightning settings page. The box is off until you do. While it is off, `/.well-known/amboss-agent` and `/wp-json/amboss-agent/v1` answer HTTP 404.
+
+No new API key, wallet, or secret. The plugin writes an L402 signing secret into `wp_options` the first time you enable the box. Agents pay the same Amboss wallet, and the existing webhook still marks the order paid.
+
+With the box on:
+
+1. `GET /.well-known/amboss-agent` describes the L402 checkout.
+2. `GET /wp-json/amboss-agent/v1/catalog` lists purchasable products (`id`, `name`, `price`, `currency`, `stock`, `type`, `required_inputs`).
+3. `POST /wp-json/amboss-agent/v1/checkout` with `email` and `items` (plus `shipping_address` for physical goods). WooCommerce calculates tax and shipping. The response is HTTP 402 with `WWW-Authenticate: L402 macaroon="...", invoice="..."`.
+4. The agent pays the Lightning invoice, then repeats the POST with `Authorization: L402 <macaroon>:<preimage>`. The store checks the macaroon and that `sha256(preimage)` matches the invoice payment hash, marks the order paid once, tags it **Paid by AI agent**, and returns download links for downloadable products.
+
+v1 sells simple downloadable or virtual products, and simple physical products that ship by **flat rate** or **free shipping**. Anything else is HTTP 422. Unpaid agent orders are cancelled when the invoice expires. New pending orders are rate limited per IP.
+
+```bash
+curl -s https://shop.example/.well-known/amboss-agent
+
+curl -s https://shop.example/wp-json/amboss-agent/v1/catalog
+
+curl -si -X POST https://shop.example/wp-json/amboss-agent/v1/checkout \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"buyer@example.com","items":[{"product_id":123,"quantity":1}]}'
+
+curl -s -X POST https://shop.example/wp-json/amboss-agent/v1/checkout \
+  -H 'Authorization: L402 <macaroon>:<hex-preimage>'
+```
+
+The Amboss discount, when you set one, applies to these orders too. The store still has to be USD, and the API key, wallet, and webhook from the steps above still have to be in place.
+
 ## Development
 
 ```bash

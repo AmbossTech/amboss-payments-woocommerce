@@ -79,6 +79,9 @@ final class Amboss_Webhook {
 	 */
 	private static function complete( WC_Order $order, string $transaction_id, bool $is_current, array $data ): void {
 		if ( $order->is_paid() ) {
+			if ( class_exists( 'Amboss_Agent' ) ) {
+				Amboss_Agent::tag_paid_order( $order );
+			}
 			return;
 		}
 
@@ -100,5 +103,8 @@ final class Amboss_Webhook {
 		}
 
 		$order->payment_complete( $transaction_id );
+		if ( class_exists( 'Amboss_Agent' ) ) {
+			Amboss_Agent::tag_paid_order( $order );
+		}
 	}
 }
