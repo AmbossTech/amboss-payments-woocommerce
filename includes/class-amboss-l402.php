@@ -203,9 +203,15 @@ final class Amboss_L402_Macaroon {
 }
 
 /**
- * L402 macaroon bound to the order id, the minor-unit total, and an expiry.
+ * L402 macaroon bound to the order id, the minor-unit total, and the invoice.
+ *
+ * expires_at is the invoice expiry, for the client. It is not checked on
+ * replay: a node only settles an unexpired invoice, so a preimage that matches
+ * the payment hash proves an on-time payment whenever it is presented.
  */
 final class Amboss_L402_Token {
+
+	private const CAVEATS = array( 'order_id', 'amount', 'currency', 'payment_hash', 'expires_at' );
 
 	/**
 	 * @return array{macaroon: string, header: string, caveats: array<string, string>}
@@ -260,14 +266,11 @@ final class Amboss_L402_Token {
 	/**
 	 * @return array{order_id: string, amount: string, currency: string, payment_hash: string, expires_at: int}
 	 */
-	public static function verify( string $secret, string $macaroon, string $preimage_hex, int $now ): array {
+	public static function verify( string $secret, string $macaroon, string $preimage_hex ): array {
 		$parsed  = Amboss_L402_Macaroon::verify( $secret, $macaroon );
 		$caveats = self::caveat_map( $parsed['caveats'] );
 		if ( ( $parsed['identifier'] ?? '' ) !== 'l402-order-' . $caveats['order_id'] ) {
 			throw new Amboss_L402_Exception( 'bad_signature' );
-		}
-		if ( $now > (int) $caveats['expires_at'] ) {
-			throw new Amboss_L402_Exception( 'expired' );
 		}
 		if ( ! Amboss_L402_Preimage::matches( $preimage_hex, $caveats['payment_hash'] ) ) {
 			throw new Amboss_L402_Exception( 'preimage_mismatch' );
@@ -305,6 +308,9 @@ final class Amboss_L402_Token {
 	}
 
 	/**
+	 * A token holder can append caveats and re-sign them, so a key that appears
+	 * twice, or one this code does not issue, is rejected instead of read.
+	 *
 	 * @param string[] $lines
 	 * @return array{order_id: string, amount: string, currency: string, payment_hash: string, expires_at: string}
 	 */
@@ -315,10 +321,13 @@ final class Amboss_L402_Token {
 			if ( 2 !== count( $parts ) || '' === $parts[0] || '' === $parts[1] ) {
 				throw new Amboss_L402_Exception( 'invalid_caveat' );
 			}
+			if ( isset( $map[ $parts[0] ] ) || ! in_array( $parts[0], self::CAVEATS, true ) ) {
+				throw new Amboss_L402_Exception( 'invalid_caveat' );
+			}
 			$map[ $parts[0] ] = $parts[1];
 		}
 
-		foreach ( array( 'order_id', 'amount', 'currency', 'payment_hash', 'expires_at' ) as $required ) {
+		foreach ( self::CAVEATS as $required ) {
 			if ( ! isset( $map[ $required ] ) || ! is_string( $map[ $required ] ) || '' === $map[ $required ] ) {
 				throw new Amboss_L402_Exception( 'invalid_caveat' );
 			}

@@ -23,6 +23,11 @@ final class Amboss_Agent_Settings {
 
 final class Amboss_Agent_Not_Buyable extends RuntimeException {}
 
+/**
+ * Another request holds the order (webhook, replay or expiry). Retry shortly.
+ */
+final class Amboss_Agent_Busy extends RuntimeException {}
+
 final class Amboss_Agent_Order {
 
 	/** @var string */
@@ -215,9 +220,21 @@ final class Amboss_Agent_Policy {
 		$inputs = array( 'email' );
 		if ( true === ( $product['needs_shipping'] ?? false ) ) {
 			$inputs[] = 'shipping_address';
+		} elseif ( self::needs_tax_address( $product ) ) {
+			$inputs[] = 'billing_address';
 		}
 
 		return $inputs;
+	}
+
+	/**
+	 * The store taxes by customer address, so a digital order needs the
+	 * buyer's country to be priced.
+	 *
+	 * @param array<string, mixed> $product
+	 */
+	public static function needs_tax_address( array $product ): bool {
+		return true === ( $product['needs_tax_address'] ?? false );
 	}
 }
 
@@ -237,6 +254,7 @@ final class Amboss_Agent_Discovery {
 			'discovery'        => $discovery_url,
 			'www_authenticate' => 'L402 macaroon="<macaroon>", invoice="<bolt11>"',
 			'authorization'    => 'Authorization: L402 <macaroon>:<hex-preimage>',
+			'catalog_paging'   => 'GET catalog?page=<n>&per_page=<1-100>; follow "next" until it is null',
 			'scope'            => array(
 				'digital and downloadable products',
 				'flat rate or free shipping',
@@ -294,15 +312,29 @@ final class Amboss_Agent_Rate_Limiter {
 	/** @var int */
 	private $window_seconds;
 
-	public function __construct( Amboss_Agent_Hit_Counter $counter, int $limit = 20, int $window_seconds = 3600 ) {
+	/** @var int */
+	private $store_limit;
+
+	/**
+	 * @param int $limit       Pending orders per client IP per window.
+	 * @param int $store_limit Pending orders for the whole store per window. Caps
+	 *                         abuse from many IPs, and pending orders hold stock.
+	 */
+	public function __construct( Amboss_Agent_Hit_Counter $counter, int $limit = 20, int $window_seconds = 3600, int $store_limit = 200 ) {
 		$this->counter        = $counter;
 		$this->limit          = $limit;
 		$this->window_seconds = $window_seconds;
+		$this->store_limit    = $store_limit;
 	}
 
 	public function assert_allowed( string $ip, int $now ): void {
-		$count = $this->counter->increment( '' === $ip ? 'unknown' : $ip, $this->window_seconds, $now );
+		$count = $this->counter->increment( 'ip|' . ( '' === $ip ? 'unknown' : $ip ), $this->window_seconds, $now );
 		if ( $count > $this->limit ) {
+			throw new Amboss_Agent_Rate_Limit_Exception( $this->window_seconds );
+		}
+
+		$store_count = $this->counter->increment( 'store', $this->window_seconds, $now );
+		if ( $store_count > $this->store_limit ) {
 			throw new Amboss_Agent_Rate_Limit_Exception( $this->window_seconds );
 		}
 	}
@@ -311,9 +343,11 @@ final class Amboss_Agent_Rate_Limiter {
 interface Amboss_Agent_Order_Book {
 
 	/**
-	 * @return array<int, array<string, mixed>>
+	 * One page of published simple products, before the agent policy filter.
+	 *
+	 * @return array{products: array<int, array<string, mixed>>, total_pages: int}
 	 */
-	public function products(): array;
+	public function products( int $page, int $per_page ): array;
 
 	/**
 	 * @return array<string, mixed>|null
@@ -325,12 +359,17 @@ interface Amboss_Agent_Order_Book {
 	 * and persist a pending order. A client-supplied total is not an argument.
 	 *
 	 * @param array<int, array{product_id: string, quantity: int}> $items
-	 * @param array<string, string>|null                           $shipping_address
+	 * @param array<string, string>|null                           $shipping_address Set for physical goods; also used as the billing address.
+	 * @param array<string, string>|null                           $billing_address  Optional for digital goods; prices tax by the buyer's country.
+	 * @throws Amboss_Agent_Not_Buyable When the order cannot be priced or the stock cannot be held.
 	 */
-	public function create_pending( string $email, array $items, ?array $shipping_address ): Amboss_Agent_Order;
+	public function create_pending( string $email, array $items, ?array $shipping_address, ?array $billing_address = null ): Amboss_Agent_Order;
 
 	public function find( string $id ): ?Amboss_Agent_Order;
 
+	/**
+	 * @throws Amboss_Agent_Busy When another request holds the order.
+	 */
 	public function save( Amboss_Agent_Order $order ): void;
 
 	public function expire_unpaid( int $now ): int;
@@ -391,6 +430,8 @@ final class Amboss_Agent_Api {
 	/** @var int */
 	private $invoice_ttl;
 
+	private const CATALOG_PAGE_SIZE = 100;
+
 	/**
 	 * @param callable(): int $now
 	 */
@@ -428,7 +469,7 @@ final class Amboss_Agent_Api {
 		}
 		if ( 'catalog' === $request->route ) {
 			return 'GET' === $request->method
-				? $this->catalog()
+				? $this->catalog( $request->body )
 				: $this->error( 405, 'method_not_allowed', 'Use GET.' );
 		}
 		if ( 'checkout' === $request->route ) {
@@ -456,9 +497,15 @@ final class Amboss_Agent_Api {
 		);
 	}
 
-	private function catalog(): Amboss_Agent_Http {
+	/**
+	 * @param array<string, mixed> $query
+	 */
+	private function catalog( array $query ): Amboss_Agent_Http {
+		$page     = self::positive_int( $query['page'] ?? null, 1, PHP_INT_MAX );
+		$per_page = self::positive_int( $query['per_page'] ?? null, self::CATALOG_PAGE_SIZE, self::CATALOG_PAGE_SIZE );
+		$listing  = $this->orders->products( $page, $per_page );
 		$products = array();
-		foreach ( $this->orders->products() as $product ) {
+		foreach ( $listing['products'] as $product ) {
 			try {
 				Amboss_Agent_Policy::assert_buyable( $product );
 			} catch ( Amboss_Agent_Not_Buyable $exception ) {
@@ -475,14 +522,39 @@ final class Amboss_Agent_Api {
 			);
 		}
 
+		// Pages count store products. A page can list fewer after the policy filter.
+		$total_pages = max( 1, (int) $listing['total_pages'] );
+		$next        = null;
+		if ( $page < $total_pages ) {
+			$separator = false === strpos( $this->catalog_url, '?' ) ? '?' : '&';
+			$next      = $this->catalog_url . $separator . 'page=' . ( $page + 1 ) . '&per_page=' . $per_page;
+		}
+
 		return new Amboss_Agent_Http(
 			200,
 			array(
-				'discovery' => $this->discovery_url,
-				'checkout'  => $this->checkout_url,
-				'products'  => $products,
+				'discovery'   => $this->discovery_url,
+				'checkout'    => $this->checkout_url,
+				'products'    => $products,
+				'page'        => $page,
+				'total_pages' => $total_pages,
+				'next'        => $next,
 			)
 		);
+	}
+
+	/**
+	 * @param mixed $value
+	 */
+	private static function positive_int( $value, int $default, int $max ): int {
+		if ( is_int( $value ) || ( is_string( $value ) && preg_match( '/^\d{1,9}$/', $value ) ) ) {
+			$value = (int) $value;
+			if ( $value >= 1 ) {
+				return min( $value, $max );
+			}
+		}
+
+		return $default;
 	}
 
 	private function checkout( Amboss_Agent_Request $request ): Amboss_Agent_Http {
@@ -518,7 +590,7 @@ final class Amboss_Agent_Api {
 		}
 
 		try {
-			$order = $this->orders->create_pending( $command['email'], $command['items'], $command['shipping'] );
+			$order = $this->orders->create_pending( $command['email'], $command['items'], $command['shipping'], $command['billing'] );
 		} catch ( Amboss_Agent_Not_Buyable $exception ) {
 			return $this->error( 422, 'not_agent_buyable', $exception->getMessage() );
 		}
@@ -618,8 +690,7 @@ final class Amboss_Agent_Api {
 			$claims    = Amboss_L402_Token::verify(
 				$this->signing_secret,
 				$presented['macaroon'],
-				$presented['preimage'],
-				(int) call_user_func( $this->now )
+				$presented['preimage']
 			);
 		} catch ( Amboss_L402_Exception $exception ) {
 			return $this->error( 401, $exception->getMessage(), 'The L402 token was rejected.' );
@@ -629,8 +700,10 @@ final class Amboss_Agent_Api {
 		if ( null === $order ) {
 			return $this->error( 404, 'not_found', 'Order not found.' );
 		}
-		if ( 'cancelled' === $order->status || 'failed' === $order->status ) {
-			return $this->error( 409, 'order_closed', 'This order is no longer payable.' );
+		// A cancelled or failed order is still completed: the preimage proves the
+		// invoice was paid, as the webhook does for the same order.
+		if ( 'refunded' === $order->status ) {
+			return $this->error( 409, 'order_closed', 'This order was refunded.' );
 		}
 		if ( '' === $order->minor_amount || ! self::same( $order->minor_amount, $claims['amount'] ) || $order->currency !== $claims['currency'] ) {
 			return $this->error( 409, 'amount_mismatch', 'The token does not match the order total.' );
@@ -644,7 +717,18 @@ final class Amboss_Agent_Api {
 			++$order->paid_applications;
 		}
 		$order->tag = 'Paid by AI agent';
-		$this->orders->save( $order );
+		try {
+			$this->orders->save( $order );
+		} catch ( Amboss_Agent_Busy $exception ) {
+			return new Amboss_Agent_Http(
+				503,
+				array(
+					'error'   => 'busy',
+					'message' => 'The order is being updated. Retry with the same Authorization header.',
+				),
+				array( 'Retry-After' => '2' )
+			);
+		}
 
 		$paid = $order->is_paid();
 		return new Amboss_Agent_Http(
@@ -662,7 +746,7 @@ final class Amboss_Agent_Api {
 
 	/**
 	 * @param array<string, mixed> $body
-	 * @return array{email: string, items: array<int, array{product_id: string, quantity: int}>, shipping: array<string, string>|null}
+	 * @return array{email: string, items: array<int, array{product_id: string, quantity: int}>, shipping: array<string, string>|null, billing: array<string, string>|null}
 	 */
 	private function parse_create( array $body ): array {
 		$email = trim( (string) ( $body['email'] ?? '' ) );
@@ -678,8 +762,9 @@ final class Amboss_Agent_Api {
 			throw new Amboss_Agent_Not_Buyable( "This order isn't agent-buyable yet." );
 		}
 
-		$merged         = array();
-		$needs_shipping = false;
+		$merged            = array();
+		$needs_shipping    = false;
+		$needs_tax_address = false;
 		foreach ( $raw_items as $raw ) {
 			if ( ! is_array( $raw ) ) {
 				throw new Amboss_Agent_Not_Buyable( "This product isn't agent-buyable yet." );
@@ -711,11 +796,17 @@ final class Amboss_Agent_Api {
 			if ( true === ( $product['needs_shipping'] ?? false ) ) {
 				$needs_shipping = true;
 			}
+			if ( Amboss_Agent_Policy::needs_tax_address( $product ) ) {
+				$needs_tax_address = true;
+			}
 		}
 
 		$shipping = null;
+		$billing  = null;
 		if ( $needs_shipping ) {
 			$shipping = $this->shipping_address( $body['shipping_address'] ?? $body['shipping'] ?? null );
+		} elseif ( $needs_tax_address || isset( $body['billing_address'] ) ) {
+			$billing = $this->billing_address( $body['billing_address'] ?? null );
 		}
 
 		$items = array();
@@ -730,6 +821,7 @@ final class Amboss_Agent_Api {
 			'email'    => $email,
 			'items'    => $items,
 			'shipping' => $shipping,
+			'billing'  => $billing,
 		);
 	}
 
@@ -742,6 +834,39 @@ final class Amboss_Agent_Api {
 			throw new Amboss_Agent_Not_Buyable( 'A shipping address is required for physical goods. This order is not agent-buyable without one.' );
 		}
 
+		$address = self::address_fields( $value );
+		if ( '' === $address['address_1'] || '' === $address['city'] || '' === $address['postcode'] || ! preg_match( '/^[A-Z]{2}$/', $address['country'] ) ) {
+			throw new Amboss_Agent_Not_Buyable( 'A shipping address with address_1, city, postcode, and country is required. This order is not agent-buyable without it.' );
+		}
+
+		return $address;
+	}
+
+	/**
+	 * Digital goods: only the country is required, so the store can price tax.
+	 *
+	 * @param mixed $value
+	 * @return array<string, string>
+	 */
+	private function billing_address( $value ): array {
+		$message = 'A billing_address with a two-letter country is required to price tax for this order.';
+		if ( ! is_array( $value ) ) {
+			throw new Amboss_Agent_Not_Buyable( $message );
+		}
+
+		$address = self::address_fields( $value );
+		if ( ! preg_match( '/^[A-Z]{2}$/', $address['country'] ) ) {
+			throw new Amboss_Agent_Not_Buyable( $message );
+		}
+
+		return $address;
+	}
+
+	/**
+	 * @param array<string, mixed> $value
+	 * @return array<string, string>
+	 */
+	private static function address_fields( array $value ): array {
 		$address = array(
 			'first_name' => trim( (string) ( $value['first_name'] ?? 'AI' ) ),
 			'last_name'  => trim( (string) ( $value['last_name'] ?? 'Agent' ) ),
@@ -752,9 +877,6 @@ final class Amboss_Agent_Api {
 			'postcode'   => trim( (string) ( $value['postcode'] ?? '' ) ),
 			'country'    => strtoupper( trim( (string) ( $value['country'] ?? '' ) ) ),
 		);
-		if ( '' === $address['address_1'] || '' === $address['city'] || '' === $address['postcode'] || ! preg_match( '/^[A-Z]{2}$/', $address['country'] ) ) {
-			throw new Amboss_Agent_Not_Buyable( 'A shipping address with address_1, city, postcode, and country is required. This order is not agent-buyable without it.' );
-		}
 		foreach ( $address as $field ) {
 			if ( strlen( $field ) > 200 ) {
 				throw new Amboss_Agent_Not_Buyable( "This order isn't agent-buyable yet." );

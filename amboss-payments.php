@@ -39,6 +39,7 @@ add_action(
 		}
 
 		require_once __DIR__ . '/includes/class-amboss-client.php';
+		require_once __DIR__ . '/includes/class-amboss-lock.php';
 		require_once __DIR__ . '/includes/class-amboss-l402.php';
 		require_once __DIR__ . '/includes/class-amboss-amounts.php';
 		require_once __DIR__ . '/includes/class-amboss-agent-api.php';

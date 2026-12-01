@@ -17,6 +17,9 @@ final class Amboss_Agent {
 
 	private const CRON_HOOK = 'amboss_agent_expire_orders';
 
+	// Requested invoice lifetime. Amboss may cap it lower, never higher.
+	public const INVOICE_TTL_SECONDS = 900;
+
 	public static function register(): void {
 		add_action( 'init', array( self::class, 'register_rewrite' ) );
 		add_filter( 'query_vars', array( self::class, 'query_vars' ) );
@@ -147,8 +150,7 @@ final class Amboss_Agent {
 	}
 
 	public static function rest_catalog( WP_REST_Request $request ): WP_REST_Response {
-		unset( $request );
-		return self::dispatch( 'GET', 'catalog', array(), array() );
+		return self::dispatch( 'GET', 'catalog', $request->get_query_params(), array() );
 	}
 
 	public static function rest_checkout( WP_REST_Request $request ): WP_REST_Response {
@@ -269,14 +271,14 @@ final class Amboss_Agent {
 			$enabled ? self::ensure_signing_secret() : '',
 			new Amboss_Agent_Wc_Orders(),
 			new Amboss_Agent_Wc_Invoice(),
-			new Amboss_Agent_Rate_Limiter( new Amboss_Agent_Transient_Hits(), 20, HOUR_IN_SECONDS ),
+			new Amboss_Agent_Rate_Limiter( new Amboss_Agent_Transient_Hits(), 20, HOUR_IN_SECONDS, 200 ),
 			static function (): int {
 				return time();
 			},
 			(string) rest_url( 'amboss-agent/v1/catalog' ),
 			(string) rest_url( 'amboss-agent/v1/checkout' ),
 			(string) home_url( '/.well-known/amboss-agent' ),
-			900
+			self::INVOICE_TTL_SECONDS
 		);
 	}
 
@@ -308,6 +310,10 @@ final class Amboss_Agent {
 
 	private static function client_ip(): string {
 		$ip = isset( $_SERVER['REMOTE_ADDR'] ) ? (string) $_SERVER['REMOTE_ADDR'] : '';
+		// Behind a reverse proxy REMOTE_ADDR is the proxy, so all agents share one
+		// limit. X-Forwarded-For can be forged, so it is not read here; a store
+		// that trusts its proxy can return the client IP from this filter.
+		$ip = (string) apply_filters( 'amboss_agent_client_ip', $ip );
 		return substr( $ip, 0, 64 );
 	}
 
@@ -330,8 +336,16 @@ final class Amboss_Agent_Transient_Hits implements Amboss_Agent_Hit_Counter {
 	public function increment( string $key, int $window_seconds, int $now ): int {
 		$window = intdiv( $now, max( 1, $window_seconds ) );
 		$name   = 'amboss_agent_rl_' . md5( $key . '|' . $window );
-		$count  = (int) get_transient( $name ) + 1;
-		set_transient( $name, $count, max( 1, $window_seconds ) );
+		// A busy lock counts as over the limit.
+		$count = PHP_INT_MAX;
+		Amboss_Lock::run(
+			'rate|' . $name,
+			static function () use ( $name, $window_seconds, &$count ): void {
+				$count = (int) get_transient( $name ) + 1;
+				set_transient( $name, $count, max( 1, $window_seconds ) );
+			},
+			5
+		);
 
 		return $count;
 	}
@@ -375,30 +389,47 @@ final class Amboss_Agent_Wc_Invoice implements Amboss_Agent_Invoice_Issuer {
  */
 final class Amboss_Agent_Wc_Orders implements Amboss_Agent_Order_Book {
 
-	public function products(): array {
+	private const ADDRESS_FIELDS = array( 'first_name', 'last_name', 'address_1', 'address_2', 'city', 'state', 'postcode', 'country' );
+
+	private const EXPIRE_BATCH_SIZE  = 50;
+	private const EXPIRE_MAX_BATCHES = 20;
+	// Slack for clock skew between this server and Amboss.
+	private const EXPIRE_GRACE_SECONDS = 60;
+
+	public function products( int $page, int $per_page ): array {
 		if ( ! function_exists( 'wc_get_products' ) ) {
-			return array();
+			return array(
+				'products'    => array(),
+				'total_pages' => 1,
+			);
 		}
 
 		$methods  = self::store_shipping_methods();
 		$currency = function_exists( 'get_woocommerce_currency' ) ? get_woocommerce_currency() : '';
 		$rows     = array();
-		$products = wc_get_products(
+		$result   = wc_get_products(
 			array(
-				'status' => 'publish',
-				'limit'  => 100,
-				'type'   => array( 'simple' ),
-				'return' => 'objects',
+				'status'   => 'publish',
+				'type'     => array( 'simple' ),
+				'limit'    => $per_page,
+				'page'     => $page,
+				'paginate' => true,
+				'orderby'  => 'ID',
+				'order'    => 'ASC',
+				'return'   => 'objects',
 			)
 		);
-		foreach ( $products as $product ) {
+		foreach ( $result->products as $product ) {
 			if ( ! is_object( $product ) ) {
 				continue;
 			}
 			$rows[] = self::map_product( $product, $currency, $methods );
 		}
 
-		return $rows;
+		return array(
+			'products'    => $rows,
+			'total_pages' => (int) $result->max_num_pages,
+		);
 	}
 
 	public function product( string $id ): ?array {
@@ -417,17 +448,17 @@ final class Amboss_Agent_Wc_Orders implements Amboss_Agent_Order_Book {
 		);
 	}
 
-	public function create_pending( string $email, array $items, ?array $shipping_address ): Amboss_Agent_Order {
-		if ( ! function_exists( 'wc_load_cart' ) || ! function_exists( 'wc_create_order' ) ) {
+	public function create_pending( string $email, array $items, ?array $shipping_address, ?array $billing_address = null ): Amboss_Agent_Order {
+		if ( ! function_exists( 'WC' ) || ! function_exists( 'wc_create_order' ) ) {
 			throw new Amboss_Agent_Not_Buyable( "This order isn't agent-buyable yet." );
 		}
 
-		$this->boot_cart();
+		$previous       = $this->isolate_cart();
 		$needs_shipping = false;
+		$order          = null;
 		try {
-			WC()->cart->empty_cart();
 			WC()->session->set( 'chosen_payment_method', Amboss_Gateway::ID );
-			$this->place_customer( $email, $shipping_address );
+			$this->place_customer( $email, $shipping_address, $billing_address );
 
 			foreach ( $items as $item ) {
 				$product = wc_get_product( (int) $item['product_id'] );
@@ -448,6 +479,7 @@ final class Amboss_Agent_Wc_Orders implements Amboss_Agent_Order_Book {
 
 			$order = wc_create_order( array( 'customer_id' => 0 ) );
 			if ( is_wp_error( $order ) || ! $order instanceof WC_Order ) {
+				$order = null;
 				throw new Amboss_Agent_Not_Buyable( "This order isn't agent-buyable yet." );
 			}
 
@@ -458,7 +490,7 @@ final class Amboss_Agent_Wc_Orders implements Amboss_Agent_Order_Book {
 				$this->add_shipping_item( $order );
 			}
 			$this->copy_fees( $order );
-			$this->copy_address( $order, $email, $shipping_address );
+			$this->copy_address( $order, $email, $shipping_address, $billing_address );
 			$order->set_payment_method( Amboss_Gateway::ID );
 			$order->set_payment_method_title( __( 'Pay with Bitcoin / Crypto', 'amboss-payments' ) );
 			$order->set_created_via( 'amboss-agent' );
@@ -468,10 +500,10 @@ final class Amboss_Agent_Wc_Orders implements Amboss_Agent_Order_Book {
 
 			$total = self::display_total( $order );
 			if ( (float) $total <= 0 ) {
-				$order->update_status( 'cancelled', __( 'Agent checkout cannot invoice a zero total.', 'amboss-payments' ) );
 				throw new Amboss_Agent_Not_Buyable( "This order isn't agent-buyable yet." );
 			}
 
+			$this->hold_stock( $order );
 			$order->update_status( 'pending', __( 'Awaiting Lightning payment from an AI agent.', 'amboss-payments' ) );
 
 			return new Amboss_Agent_Order(
@@ -483,10 +515,14 @@ final class Amboss_Agent_Wc_Orders implements Amboss_Agent_Order_Book {
 				$needs_shipping,
 				$email
 			);
-		} finally {
-			if ( function_exists( 'WC' ) && WC()->cart ) {
-				WC()->cart->empty_cart();
+		} catch ( Throwable $exception ) {
+			// Cancelling also releases any stock held for the order.
+			if ( null !== $order && $order->get_id() ) {
+				$order->update_status( 'cancelled', __( 'Agent checkout could not create this order.', 'amboss-payments' ) );
 			}
+			throw $exception;
+		} finally {
+			$this->restore_cart( $previous );
 		}
 	}
 
@@ -523,6 +559,20 @@ final class Amboss_Agent_Wc_Orders implements Amboss_Agent_Order_Book {
 		if ( ! function_exists( 'wc_get_order' ) ) {
 			return;
 		}
+
+		if ( $order->is_paid() ) {
+			$done = Amboss_Lock::run(
+				Amboss_Lock::order_key( (int) $order->id ),
+				function () use ( $order ): void {
+					$this->complete_paid( $order );
+				}
+			);
+			if ( ! $done ) {
+				throw new Amboss_Agent_Busy( 'Order is locked.' );
+			}
+			return;
+		}
+
 		$wc = wc_get_order( (int) $order->id );
 		if ( ! $wc instanceof WC_Order ) {
 			return;
@@ -543,22 +593,24 @@ final class Amboss_Agent_Wc_Orders implements Amboss_Agent_Order_Book {
 		$wc->save();
 
 		if ( 'cancelled' === $order->status && ! $wc->has_status( array( 'cancelled', 'completed', 'processing', 'refunded' ) ) ) {
-			$wc->update_status( 'cancelled', __( 'Unpaid agent invoice expired.', 'amboss-payments' ) );
+			$wc->update_status( 'cancelled', __( 'Agent invoice could not be created.', 'amboss-payments' ) );
 		}
+	}
 
-		if ( ! $order->is_paid() ) {
-			return;
-		}
-
-		$wc = wc_get_order( (int) $order->id );
-		if ( ! $wc instanceof WC_Order ) {
+	/**
+	 * Runs under the order lock. The preimage proved the payment, so a pending,
+	 * failed or expired-and-cancelled order is completed, as the webhook does.
+	 */
+	private function complete_paid( Amboss_Agent_Order $order ): void {
+		$wc = Amboss_Lock::fresh_order( (int) $order->id );
+		if ( null === $wc ) {
 			return;
 		}
 
 		$invoiced = (string) $wc->get_meta( Amboss_Gateway::META_ORDER_TOTAL );
 		$current  = self::display_total( $wc );
 		if ( '' !== $invoiced && $invoiced !== $current && ! $wc->is_paid() ) {
-			if ( $wc->has_status( 'pending' ) ) {
+			if ( ! $wc->has_status( 'on-hold' ) ) {
 				$wc->update_status( 'on-hold', __( 'The order total changed after the Amboss invoice was created. Check the payment by hand.', 'amboss-payments' ) );
 			}
 			$order->status = (string) $wc->get_status();
@@ -569,42 +621,133 @@ final class Amboss_Agent_Wc_Orders implements Amboss_Agent_Order_Book {
 		if ( ! $wc->is_paid() ) {
 			$wc->payment_complete( $order->transaction_id );
 		}
-		$fresh = wc_get_order( (int) $order->id );
-		if ( $fresh instanceof WC_Order ) {
+		$fresh = Amboss_Lock::fresh_order( (int) $order->id );
+		if ( null !== $fresh ) {
 			Amboss_Agent::tag_paid_order( $fresh );
 			$order->status    = (string) $fresh->get_status();
 			$order->downloads = Amboss_Agent::download_links( $fresh );
-			$order->tag       = 'Paid by AI agent';
+			$order->tag       = $fresh->is_paid() ? 'Paid by AI agent' : '';
 		}
 	}
 
+	/**
+	 * Cancels unpaid agent orders whose invoice can no longer be paid. The
+	 * query selects only such orders, oldest first, so a large queue drains in
+	 * batches instead of hiding old orders behind new ones. $now is the time
+	 * the sweep runs.
+	 */
 	public function expire_unpaid( int $now ): int {
 		if ( ! function_exists( 'wc_get_orders' ) ) {
 			return 0;
 		}
 
 		$expired = 0;
-		$orders  = wc_get_orders(
-			array(
-				'status'     => array( 'pending' ),
-				'limit'      => 50,
-				'meta_key'   => Amboss_Agent::META_AGENT,
-				'meta_value' => 'yes',
-				'return'     => 'objects',
-			)
-		);
-		foreach ( $orders as $order ) {
-			if ( ! $order instanceof WC_Order ) {
-				continue;
+		for ( $batch = 0; $batch < self::EXPIRE_MAX_BATCHES; $batch++ ) {
+			$order_ids = wc_get_orders(
+				array(
+					'status'       => array( 'pending' ),
+					'limit'        => self::EXPIRE_BATCH_SIZE,
+					'orderby'      => 'date',
+					'order'        => 'ASC',
+					'date_created' => '<' . ( $now - Amboss_Agent::INVOICE_TTL_SECONDS - self::EXPIRE_GRACE_SECONDS ),
+					'meta_key'     => Amboss_Agent::META_AGENT,
+					'meta_value'   => 'yes',
+					'return'       => 'ids',
+				)
+			);
+			foreach ( $order_ids as $order_id ) {
+				Amboss_Lock::run(
+					Amboss_Lock::order_key( (int) $order_id ),
+					static function () use ( $order_id, &$expired ): void {
+						$order = Amboss_Lock::fresh_order( (int) $order_id );
+						if ( null === $order || ! $order->has_status( 'pending' ) ) {
+							return;
+						}
+						$order->update_status( 'cancelled', __( 'Unpaid agent invoice expired.', 'amboss-payments' ) );
+						++$expired;
+					},
+					0
+				);
 			}
-			$expires_at = (int) $order->get_meta( '_amboss_invoice_expires_at' );
-			if ( $expires_at > 0 && $expires_at <= $now ) {
-				$order->update_status( 'cancelled', __( 'Unpaid agent invoice expired.', 'amboss-payments' ) );
-				++$expired;
+			if ( count( $order_ids ) < self::EXPIRE_BATCH_SIZE ) {
+				break;
 			}
 		}
 
 		return $expired;
+	}
+
+	/**
+	 * Holds the stock like WooCommerce checkout does, so two pending orders
+	 * cannot both buy the last unit. Cancelling the order releases it. The hold
+	 * ends with the invoice, not after the store's hold time (60 minutes by
+	 * default), so an unpaid agent order does not keep stock from shoppers.
+	 */
+	private function hold_stock( WC_Order $order ): void {
+		if ( ! function_exists( 'wc_reserve_stock_for_order' ) ) {
+			return;
+		}
+
+		$invoice_minutes = (int) ceil( ( Amboss_Agent::INVOICE_TTL_SECONDS + self::EXPIRE_GRACE_SECONDS ) / MINUTE_IN_SECONDS );
+		$cap             = static function ( $minutes ) use ( $invoice_minutes ): int {
+			return min( (int) $minutes, $invoice_minutes );
+		};
+		// The filter exists from WooCommerce 8.8. On 8.3 to 8.7 the store's hold time applies.
+		add_filter( 'woocommerce_order_hold_stock_minutes', $cap );
+		try {
+			wc_reserve_stock_for_order( $order );
+		} catch ( Exception $exception ) {
+			throw new Amboss_Agent_Not_Buyable( 'There is not enough stock for this order.' );
+		} finally {
+			remove_filter( 'woocommerce_order_hold_stock_minutes', $cap );
+		}
+	}
+
+	/**
+	 * Prices the order as a guest in memory. The shopper's session, cookie,
+	 * saved cart and account are never read or written, even when the request
+	 * carries them.
+	 *
+	 * @return array{user: int, session: mixed, customer: mixed, cart: mixed}
+	 */
+	private function isolate_cart(): array {
+		include_once WC_ABSPATH . 'includes/wc-cart-functions.php';
+		include_once WC_ABSPATH . 'includes/wc-notice-functions.php';
+
+		$previous = array(
+			'user'     => get_current_user_id(),
+			'session'  => WC()->session,
+			'customer' => WC()->customer,
+			'cart'     => WC()->cart,
+		);
+
+		wp_set_current_user( 0 );
+		// Defined here, not at file level: WC_Session does not exist when the
+		// plugin is deactivated without WooCommerce.
+		WC()->session  = new class() extends WC_Session {};
+		WC()->customer = new WC_Customer( 0, true );
+		// No cart session hooks: they set cookies and write the persistent cart.
+		add_filter( 'woocommerce_cart_session_initialize', '__return_false' );
+		try {
+			WC()->cart = new WC_Cart();
+		} finally {
+			remove_filter( 'woocommerce_cart_session_initialize', '__return_false' );
+		}
+
+		return $previous;
+	}
+
+	/**
+	 * @param array{user: int, session: mixed, customer: mixed, cart: mixed} $previous
+	 */
+	private function restore_cart( array $previous ): void {
+		if ( WC()->cart ) {
+			WC()->cart->empty_cart( false );
+		}
+		WC()->cart     = $previous['cart'];
+		WC()->customer = $previous['customer'];
+		WC()->session  = $previous['session'];
+		wp_set_current_user( $previous['user'] );
 	}
 
 	/**
@@ -619,16 +762,21 @@ final class Amboss_Agent_Wc_Orders implements Amboss_Agent_Order_Book {
 		}
 
 		return array(
-			'id'               => (string) $product->get_id(),
-			'name'             => (string) $product->get_name(),
-			'price'            => $price,
-			'currency'         => $currency,
-			'stock'            => $product->managing_stock() ? (int) $product->get_stock_quantity() : null,
-			'type'             => (string) $product->get_type(),
-			'purchasable'      => (bool) $product->is_purchasable() && (bool) $product->is_in_stock(),
-			'needs_shipping'   => $needs_shipping,
-			'shipping_methods' => $needs_shipping ? $shipping_methods : array(),
+			'id'                => (string) $product->get_id(),
+			'name'              => (string) $product->get_name(),
+			'price'             => $price,
+			'currency'          => $currency,
+			'stock'             => $product->managing_stock() ? (int) $product->get_stock_quantity() : null,
+			'type'              => (string) $product->get_type(),
+			'purchasable'       => (bool) $product->is_purchasable() && (bool) $product->is_in_stock(),
+			'needs_shipping'    => $needs_shipping,
+			'needs_tax_address' => ! $needs_shipping && self::taxes_by_customer_address() && (bool) $product->is_taxable(),
+			'shipping_methods'  => $needs_shipping ? $shipping_methods : array(),
 		);
+	}
+
+	private static function taxes_by_customer_address(): bool {
+		return function_exists( 'wc_tax_enabled' ) && wc_tax_enabled() && 'base' !== get_option( 'woocommerce_tax_based_on', 'shipping' );
 	}
 
 	/**
@@ -658,38 +806,28 @@ final class Amboss_Agent_Wc_Orders implements Amboss_Agent_Order_Book {
 		return array_values( array_unique( $found ) );
 	}
 
-	private function boot_cart(): void {
-		wc_load_cart();
-		if ( ! function_exists( 'WC' ) || ! WC()->cart || ! WC()->session ) {
-			throw new Amboss_Agent_Not_Buyable( "This order isn't agent-buyable yet." );
-		}
-		if ( method_exists( WC()->session, 'set_customer_session_cookie' ) ) {
-			WC()->session->set_customer_session_cookie( true );
-		}
-	}
-
 	/**
-	 * @param array<string, string>|null $address
+	 * A shipping address is also the billing address. A digital order may
+	 * have only a billing address, which sets the tax location.
+	 *
+	 * @param array<string, string>|null $shipping
+	 * @param array<string, string>|null $billing
 	 */
-	private function place_customer( string $email, ?array $address ): void {
+	private function place_customer( string $email, ?array $shipping, ?array $billing ): void {
 		$customer = WC()->customer;
-		if ( ! is_object( $customer ) ) {
-			return;
-		}
 		$customer->set_billing_email( $email );
+		$address = $shipping ?? $billing;
 		if ( null === $address ) {
 			$customer->set_billing_first_name( 'AI' );
 			$customer->set_billing_last_name( 'Agent' );
 			return;
 		}
-		foreach ( array( 'first_name', 'last_name', 'address_1', 'address_2', 'city', 'state', 'postcode', 'country' ) as $field ) {
+		foreach ( self::ADDRESS_FIELDS as $field ) {
 			$value = $address[ $field ] ?? '';
-			$customer->{ 'set_shipping_' . $field }( $value );
 			$customer->{ 'set_billing_' . $field }( $value );
-		}
-		$customer->set_billing_email( $email );
-		if ( method_exists( $customer, 'save' ) ) {
-			$customer->save();
+			if ( null !== $shipping ) {
+				$customer->{ 'set_shipping_' . $field }( $value );
+			}
 		}
 	}
 
@@ -780,19 +918,23 @@ final class Amboss_Agent_Wc_Orders implements Amboss_Agent_Order_Book {
 	}
 
 	/**
-	 * @param array<string, string>|null $address
+	 * @param array<string, string>|null $shipping
+	 * @param array<string, string>|null $billing
 	 */
-	private function copy_address( WC_Order $order, string $email, ?array $address ): void {
+	private function copy_address( WC_Order $order, string $email, ?array $shipping, ?array $billing ): void {
 		$order->set_billing_email( $email );
+		$address = $shipping ?? $billing;
 		if ( null === $address ) {
 			$order->set_billing_first_name( 'AI' );
 			$order->set_billing_last_name( 'Agent' );
 			return;
 		}
-		foreach ( array( 'first_name', 'last_name', 'address_1', 'address_2', 'city', 'state', 'postcode', 'country' ) as $field ) {
+		foreach ( self::ADDRESS_FIELDS as $field ) {
 			$value = isset( $address[ $field ] ) ? sanitize_text_field( $address[ $field ] ) : '';
 			$order->{ 'set_billing_' . $field }( $value );
-			$order->{ 'set_shipping_' . $field }( $value );
+			if ( null !== $shipping ) {
+				$order->{ 'set_shipping_' . $field }( $value );
+			}
 		}
 	}
 

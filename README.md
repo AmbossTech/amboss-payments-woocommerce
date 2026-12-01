@@ -92,11 +92,11 @@ No new API key, wallet, or secret. The plugin writes an L402 signing secret into
 With the box on:
 
 1. `GET /.well-known/amboss-agent` describes the L402 checkout.
-2. `GET /wp-json/amboss-agent/v1/catalog` lists purchasable products (`id`, `name`, `price`, `currency`, `stock`, `type`, `required_inputs`).
-3. `POST /wp-json/amboss-agent/v1/checkout` with `email` and `items` (plus `shipping_address` for physical goods). WooCommerce calculates tax and shipping. The response is HTTP 402 with `WWW-Authenticate: L402 macaroon="...", invoice="..."`.
-4. The agent pays the Lightning invoice, then repeats the POST with `Authorization: L402 <macaroon>:<preimage>`. The store checks the macaroon and that `sha256(preimage)` matches the invoice payment hash, marks the order paid once, tags it **Paid by AI agent**, and returns download links for downloadable products.
+2. `GET /wp-json/amboss-agent/v1/catalog` lists purchasable products (`id`, `name`, `price`, `currency`, `stock`, `type`, `required_inputs`), 100 per page. Use `?page=<n>&per_page=<1-100>`, and follow `next` until it is `null`.
+3. `POST /wp-json/amboss-agent/v1/checkout` with `email` and `items`. Add `shipping_address` for physical goods. Add `billing_address` (at least `country`) when `required_inputs` asks for it: that is a taxable digital product in a store that taxes by customer address. WooCommerce calculates tax and shipping, and holds the stock until the order is paid or cancelled. The response is HTTP 402 with `WWW-Authenticate: L402 macaroon="...", invoice="..."`.
+4. The agent pays the Lightning invoice, then repeats the POST with `Authorization: L402 <macaroon>:<preimage>`. The store checks the macaroon and that `sha256(preimage)` matches the invoice payment hash, marks the order paid once, tags it **Paid by AI agent**, and returns download links for downloadable products. The replay also works after the invoice expiry, because only a paid invoice gives a preimage. HTTP 503 means the order is being updated: retry the same request.
 
-v1 sells simple downloadable or virtual products, and simple physical products that ship by **flat rate** or **free shipping**. Anything else is HTTP 422. Unpaid agent orders are cancelled when the invoice expires. New pending orders are rate limited per IP.
+v1 sells simple downloadable or virtual products, and simple physical products that ship by **flat rate** or **free shipping**. Anything else is HTTP 422. Unpaid agent orders are cancelled after the invoice expires. New pending orders are rate limited: 20 per IP and 200 for the store, per hour. Behind a reverse proxy every request has the proxy's IP. If you trust your proxy, return the client IP from the `amboss_agent_client_ip` filter.
 
 ```bash
 curl -s https://shop.example/.well-known/amboss-agent

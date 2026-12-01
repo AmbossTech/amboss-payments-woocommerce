@@ -50,13 +50,55 @@ function test_l402_issue_and_verify(): void {
 	assert( in_array( 'expires_at = 1700000900', $parsed['caveats'], true ) );
 
 	$auth   = Amboss_L402_Token::parse_authorization( 'L402 ' . $issued['macaroon'] . ':' . agent_preimage() );
-	$claims = Amboss_L402_Token::verify( $secret, $auth['macaroon'], $auth['preimage'], 1700000000 );
+	$claims = Amboss_L402_Token::verify( $secret, $auth['macaroon'], $auth['preimage'] );
 	check_same( '55', $claims['order_id'], 'order id' );
 	check_same( '11000000', $claims['amount'], 'amount' );
 	check_same( $hash, $claims['payment_hash'], 'payment hash' );
 }
 
-function test_l402_rejects_bad_signature_wrong_key_and_expiry(): void {
+/**
+ * What a token holder can do without the secret: append a caveat and chain
+ * the signature with HMAC(old signature, caveat).
+ */
+function agent_append_caveat( string $macaroon, string $caveat ): string {
+	$binary    = base64_decode( $macaroon, true );
+	// The signature packet is the last 47 bytes: 4 length + "signature " + 32 + "\n".
+	$sig_start = strlen( $binary ) - 47;
+	$signature = substr( $binary, $sig_start + 14, 32 );
+	$packet    = static function ( string $field, string $data ): string {
+		return sprintf( '%04x', 4 + strlen( $field ) + 1 + strlen( $data ) + 1 ) . $field . ' ' . $data . "\n";
+	};
+
+	return base64_encode(
+		substr( $binary, 0, $sig_start )
+		. $packet( 'cid', $caveat )
+		. $packet( 'signature', hash_hmac( 'sha256', $caveat, $signature, true ) )
+	);
+}
+
+function test_appended_caveats_are_rejected(): void {
+	$secret = 'agent-signing-secret-generated-once';
+	$issued = Amboss_L402_Token::issue( $secret, '55', '11000000', 'USD', agent_hash(), 1700000900, 'lnbc1testinvoice' );
+
+	$extended = agent_append_caveat( $issued['macaroon'], 'expires_at = 99999999999' );
+	Amboss_L402_Macaroon::verify( $secret, $extended );
+	expect_l402(
+		function () use ( $secret, $extended ): void {
+			Amboss_L402_Token::verify( $secret, $extended, agent_preimage() );
+		},
+		'invalid_caveat'
+	);
+
+	$unknown = agent_append_caveat( $issued['macaroon'], 'tier = gold' );
+	expect_l402(
+		function () use ( $secret, $unknown ): void {
+			Amboss_L402_Token::verify( $secret, $unknown, agent_preimage() );
+		},
+		'invalid_caveat'
+	);
+}
+
+function test_l402_rejects_bad_signature_and_wrong_key(): void {
 	$secret = 'agent-signing-secret-generated-once';
 	$issued = Amboss_L402_Token::issue( $secret, '55', '11000000', 'USD', agent_hash(), 1700000900, 'lnbc1testinvoice' );
 	$tampered = substr( $issued['macaroon'], 0, -2 ) . 'aa';
@@ -71,12 +113,6 @@ function test_l402_rejects_bad_signature_wrong_key_and_expiry(): void {
 			Amboss_L402_Macaroon::verify( 'other-secret', $issued['macaroon'] );
 		},
 		'bad_signature'
-	);
-	expect_l402(
-		function () use ( $secret, $issued ): void {
-			Amboss_L402_Token::verify( $secret, $issued['macaroon'], agent_preimage(), 1700000901 );
-		},
-		'expired'
 	);
 }
 
@@ -94,7 +130,7 @@ function test_preimage_must_hash_to_the_invoice_payment_hash(): void {
 	$issued = Amboss_L402_Token::issue( 'agent-signing-secret-generated-once', '9', '500', 'USD', agent_hash(), 1700000900, 'lnbc1testinvoice' );
 	expect_l402(
 		function () use ( $issued ): void {
-			Amboss_L402_Token::verify( 'agent-signing-secret-generated-once', $issued['macaroon'], str_repeat( '02', 32 ), 1700000000 );
+			Amboss_L402_Token::verify( 'agent-signing-secret-generated-once', $issued['macaroon'], str_repeat( '02', 32 ) );
 		},
 		'preimage_mismatch'
 	);
@@ -113,6 +149,19 @@ function test_amounts_and_idempotency_key(): void {
 	check_same( '11000000', Amboss_Amounts::to_minor_units( '11.00', 6 ), '11.00 at precision 6' );
 	check_same( '1100', Amboss_Amounts::to_minor_units( '11.00', 2 ), '11.00 at precision 2' );
 	check_same( '9900000', Amboss_Amounts::to_minor_units( '9.90', 6 ), '9.90 at precision 6' );
+	// The vectors of the gateway helper this replaced, which the human checkout uses.
+	check_same( '38990000', Amboss_Amounts::to_minor_units( '38.99', 6 ), '38.99 at precision 6' );
+	check_same( '10', Amboss_Amounts::to_minor_units( '0.10', 2 ), '0.10 at precision 2' );
+	check_same( '123', Amboss_Amounts::to_minor_units( '1.230', 2 ), 'trailing zero' );
+	check_same( '5', Amboss_Amounts::to_minor_units( '5', 0 ), 'precision 0' );
+	foreach ( array( array( '1.234', 2 ), array( '0.00', 2 ), array( '-1.00', 2 ), array( '1e3', 2 ) ) as $bad ) {
+		try {
+			Amboss_Amounts::to_minor_units( $bad[0], $bad[1] );
+		} catch ( InvalidArgumentException $error ) {
+			continue;
+		}
+		throw new AssertionError( 'expected a failure for ' . $bad[0] );
+	}
 
 	$key = Amboss_Idempotency::for_order( '55', 'wc_order_55', 1 );
 	check_same( $key, Amboss_Idempotency::for_order( 55, 'wc_order_55', 1 ), 'stable key' );
@@ -128,6 +177,12 @@ final class Amboss_Agent_Memory_Orders implements Amboss_Agent_Order_Book {
 
 	/** @var int */
 	public $creates = 0;
+
+	/** @var array<string, string>|null */
+	public $last_billing = null;
+
+	/** @var bool */
+	public $busy = false;
 
 	/** @var array<string, Amboss_Agent_Order> */
 	private $orders = array();
@@ -157,15 +212,24 @@ final class Amboss_Agent_Memory_Orders implements Amboss_Agent_Order_Book {
 		);
 	}
 
-	public function products(): array {
-		return array_values( $this->products );
+	public function add_product( array $product ): void {
+		$this->products[ (string) $product['id'] ] = $product + $this->make_product( (string) $product['id'], 'Extra', '1.00', false, null, 'simple', array() );
+	}
+
+	public function products( int $page, int $per_page ): array {
+		$all = array_values( $this->products );
+		return array(
+			'products'    => array_slice( $all, ( $page - 1 ) * $per_page, $per_page ),
+			'total_pages' => max( 1, (int) ceil( count( $all ) / $per_page ) ),
+		);
 	}
 
 	public function product( string $id ): ?array {
 		return $this->products[ $id ] ?? null;
 	}
 
-	public function create_pending( string $email, array $items, ?array $shipping_address ): Amboss_Agent_Order {
+	public function create_pending( string $email, array $items, ?array $shipping_address, ?array $billing_address = null ): Amboss_Agent_Order {
+		$this->last_billing = $billing_address;
 		$subtotal       = 0;
 		$shipping       = 0;
 		$needs_shipping = false;
@@ -212,6 +276,9 @@ final class Amboss_Agent_Memory_Orders implements Amboss_Agent_Order_Book {
 	}
 
 	public function save( Amboss_Agent_Order $order ): void {
+		if ( $this->busy && $order->is_paid() ) {
+			throw new Amboss_Agent_Busy( 'Order is locked.' );
+		}
 		$this->orders[ $order->id ] = $order;
 	}
 
@@ -577,6 +644,10 @@ function test_physical_flat_rate_uses_the_server_total(): void {
 	check_same( 'Paid by AI agent', $paid->body['tag'], 'physical tag' );
 }
 
+function agent_replay( Amboss_Agent_Api $api, string $macaroon ): Amboss_Agent_Http {
+	return $api->handle( new Amboss_Agent_Request( 'POST', 'checkout', array(), array( 'Authorization' => 'L402 ' . $macaroon . ':' . agent_preimage() ) ) );
+}
+
 function test_rate_limit_and_expiry(): void {
 	$orders = new Amboss_Agent_Memory_Orders();
 	$clock  = new class() {
@@ -606,20 +677,194 @@ function test_rate_limit_and_expiry(): void {
 	$stored = $orders->find( $first->body['order_id'] );
 	assert( null !== $stored );
 	check_same( 'cancelled', $stored->status, 'cancelled' );
-	$replay = $api->handle(
+}
+
+function test_store_wide_rate_limit(): void {
+	$orders = new Amboss_Agent_Memory_Orders();
+	$api    = new Amboss_Agent_Api(
+		true,
+		'generated-agent-secret',
+		$orders,
+		new Amboss_Agent_Recording_Issuer( 6, agent_hash() ),
+		new Amboss_Agent_Rate_Limiter( new Amboss_Agent_Memory_Hits(), 5, 3600, 3 ),
+		static function (): int {
+			return 1700000000;
+		}
+	);
+
+	foreach ( array( '203.0.113.1', '203.0.113.2', '203.0.113.3' ) as $ip ) {
+		check_same( 402, $api->handle( agent_digital_checkout( $ip ) )->status, 'under the store limit ' . $ip );
+	}
+	check_same( 429, $api->handle( agent_digital_checkout( '203.0.113.4' ) )->status, 'new IP over the store limit' );
+	check_same( 3, $orders->creates, 'store limit' );
+}
+
+function test_paid_replay_after_expiry_and_sweep_completes_the_order(): void {
+	$orders = new Amboss_Agent_Memory_Orders();
+	$clock  = new class() {
+		/** @var int */
+		public $now = 1700000000;
+	};
+	$api = new Amboss_Agent_Api(
+		true,
+		'generated-agent-secret',
+		$orders,
+		new Amboss_Agent_Recording_Issuer( 6, agent_hash() ),
+		new Amboss_Agent_Rate_Limiter( new Amboss_Agent_Memory_Hits(), 20, 3600 ),
+		static function () use ( $clock ): int {
+			return $clock->now;
+		}
+	);
+
+	// Paid just before expiry; the agent replays after expiry, and after the
+	// sweep cancelled the order because no webhook arrived yet.
+	$challenge = $api->handle( agent_digital_checkout() );
+	$clock->now += 2000;
+	check_same( 1, $api->expire_unpaid(), 'swept' );
+
+	$paid = agent_replay( $api, $challenge->body['macaroon'] );
+	check_same( 200, $paid->status, 'late replay status' );
+	check_same( 'completed', $paid->body['status'], 'late replay completes' );
+	check_same( 'https://shop.example/download/1', $paid->body['downloads'][0]['url'], 'late replay download' );
+}
+
+function test_refunded_order_is_not_completed_again(): void {
+	$orders    = new Amboss_Agent_Memory_Orders();
+	$api       = agent_api( $orders );
+	$challenge = $api->handle( agent_digital_checkout() );
+	$stored    = $orders->find( $challenge->body['order_id'] );
+	assert( null !== $stored );
+	$stored->status = 'refunded';
+
+	$replay = agent_replay( $api, $challenge->body['macaroon'] );
+	check_same( 409, $replay->status, 'refunded replay' );
+	check_same( 'refunded', $stored->status, 'still refunded' );
+}
+
+function test_busy_order_asks_the_agent_to_retry(): void {
+	$orders       = new Amboss_Agent_Memory_Orders();
+	$api          = agent_api( $orders );
+	$challenge    = $api->handle( agent_digital_checkout() );
+	$orders->busy = true;
+
+	$busy = agent_replay( $api, $challenge->body['macaroon'] );
+	check_same( 503, $busy->status, 'busy status' );
+	check_same( '2', $busy->headers['Retry-After'], 'retry after' );
+
+	$orders->busy = false;
+	check_same( 200, agent_replay( $api, $challenge->body['macaroon'] )->status, 'retry succeeds' );
+}
+
+function test_digital_goods_take_a_billing_address_for_tax(): void {
+	$orders = new Amboss_Agent_Memory_Orders();
+	$orders->add_product(
+		array(
+			'id'                => '5',
+			'name'              => 'Taxed ebook',
+			'price'             => '4.00',
+			'needs_tax_address' => true,
+		)
+	);
+	$api = agent_api( $orders );
+
+	$catalog = $api->handle( new Amboss_Agent_Request( 'GET', 'catalog' ) );
+	$inputs  = array();
+	foreach ( $catalog->body['products'] as $product ) {
+		$inputs[ $product['id'] ] = $product['required_inputs'];
+	}
+	check_same( array( 'email', 'billing_address' ), $inputs['5'], 'taxed digital inputs' );
+	check_same( array( 'email' ), $inputs['1'], 'untaxed digital inputs' );
+
+	$items   = array(
+		array(
+			'product_id' => '5',
+			'quantity'   => 1,
+		),
+	);
+	$missing = $api->handle(
 		new Amboss_Agent_Request(
 			'POST',
 			'checkout',
-			array(),
-			array( 'Authorization' => 'L402 ' . $first->body['macaroon'] . ':' . agent_preimage() )
+			array(
+				'items' => $items,
+				'email' => 'buyer@example.com',
+			)
 		)
 	);
-	check_same( 401, $replay->status, 'expired replay' );
-	check_same( 'expired', $replay->body['error'], 'expired code' );
+	check_same( 422, $missing->status, 'billing address required' );
+
+	$ok = $api->handle(
+		new Amboss_Agent_Request(
+			'POST',
+			'checkout',
+			array(
+				'items'           => $items,
+				'email'           => 'buyer@example.com',
+				'billing_address' => array( 'country' => 'de' ),
+			)
+		)
+	);
+	check_same( 402, $ok->status, 'country is enough' );
+	check_same( 'DE', $orders->last_billing['country'], 'country passed on' );
+
+	$optional = $api->handle(
+		new Amboss_Agent_Request(
+			'POST',
+			'checkout',
+			array(
+				'items'           => array(
+					array(
+						'product_id' => '1',
+						'quantity'   => 1,
+					),
+				),
+				'email'           => 'buyer@example.com',
+				'billing_address' => array( 'country' => 'Germany' ),
+			)
+		)
+	);
+	check_same( 422, $optional->status, 'a given billing address is validated' );
+}
+
+function test_catalog_pages(): void {
+	$orders = new Amboss_Agent_Memory_Orders();
+	$api    = agent_api( $orders );
+
+	$first = $api->handle(
+		new Amboss_Agent_Request(
+			'GET',
+			'catalog',
+			array(
+				'page'     => '1',
+				'per_page' => '2',
+			)
+		)
+	);
+	check_same( 1, $first->body['page'], 'page 1' );
+	check_same( 2, $first->body['total_pages'], 'total pages' );
+	check_same( 'https://shop.example/wp-json/amboss-agent/v1/catalog?page=2&per_page=2', $first->body['next'], 'next link' );
+	check_same( array( '1', '2' ), array_column( $first->body['products'], 'id' ), 'page 1 ids' );
+
+	$second = $api->handle(
+		new Amboss_Agent_Request(
+			'GET',
+			'catalog',
+			array(
+				'page'     => 2,
+				'per_page' => 2,
+			)
+		)
+	);
+	check_same( null, $second->body['next'], 'last page' );
+	check_same( array(), $second->body['products'], 'page 2 has only unsupported products' );
+
+	$clamped = $api->handle( new Amboss_Agent_Request( 'GET', 'catalog', array( 'per_page' => '5000' ) ) );
+	check_same( 1, $clamped->body['total_pages'], 'per_page capped at 100' );
 }
 
 test_l402_issue_and_verify();
-test_l402_rejects_bad_signature_wrong_key_and_expiry();
+test_l402_rejects_bad_signature_and_wrong_key();
+test_appended_caveats_are_rejected();
 test_preimage_must_hash_to_the_invoice_payment_hash();
 test_authorization_requires_the_l402_scheme();
 test_amounts_and_idempotency_key();
@@ -630,3 +875,9 @@ test_wrong_preimage_does_not_mark_the_order_paid();
 test_unsupported_products_are_not_agent_buyable();
 test_physical_flat_rate_uses_the_server_total();
 test_rate_limit_and_expiry();
+test_store_wide_rate_limit();
+test_paid_replay_after_expiry_and_sweep_completes_the_order();
+test_refunded_order_is_not_completed_again();
+test_busy_order_asks_the_agent_to_retry();
+test_digital_goods_take_a_billing_address_for_tax();
+test_catalog_pages();
