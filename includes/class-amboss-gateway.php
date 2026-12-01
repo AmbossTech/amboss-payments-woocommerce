@@ -322,7 +322,7 @@ class Amboss_Gateway extends WC_Payment_Gateway {
 			}
 		} else {
 			// The BOLT11 is priced in sats. Bind the token to the USD total.
-			$minor     = self::to_base_units( $total, 2 );
+			$minor     = Amboss_Amounts::to_minor_units( $total, 2 );
 			$precision = 2;
 		}
 
@@ -460,22 +460,9 @@ class Amboss_Gateway extends WC_Payment_Gateway {
 		}
 
 		return array(
-			'amount'             => self::to_base_units( $total, (int) $asset['precision'] ),
+			'amount'             => Amboss_Amounts::to_minor_units( $total, (int) $asset['precision'] ),
 			'expires_in_seconds' => self::STABLECOIN_EXPIRY_SECONDS,
 		);
-	}
-
-	/**
-	 * Converts a decimal string such as "38.99" to an integer string in base
-	 * units, without floats: precision 6 gives "38990000".
-	 */
-	private static function to_base_units( string $amount, int $precision ): string {
-		list( $whole, $fraction ) = array_pad( explode( '.', $amount, 2 ), 2, '' );
-		$fraction                 = rtrim( $fraction, '0' );
-		if ( strlen( $fraction ) > $precision ) {
-			throw new RuntimeException( "The amount {$amount} has more decimals than the wallet asset allows ({$precision})." );
-		}
-		return ltrim( $whole . str_pad( $fraction, $precision, '0' ), '0' );
 	}
 
 	/**

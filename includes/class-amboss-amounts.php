@@ -10,53 +10,31 @@ defined( 'ABSPATH' ) || exit;
 
 final class Amboss_Amounts {
 
+	/**
+	 * "38.99" at precision 6 gives "38990000". More decimals than the asset
+	 * allows is an error: money is never rounded here.
+	 */
 	public static function to_minor_units( string $display_amount, int $precision ): string {
 		if ( $precision < 0 || $precision > 18 ) {
 			throw new InvalidArgumentException( 'Asset precision must be between 0 and 18.' );
 		}
 
 		$display_amount = trim( $display_amount );
-		if ( ! preg_match( '/^(\d+)(?:\.(\d+))?$/', $display_amount, $matches ) ) {
+		if ( ! preg_match( '/^(\d+)(?:\.(\d*))?$/', $display_amount, $matches ) ) {
 			throw new InvalidArgumentException( 'Amount must be a non-negative decimal string.' );
 		}
 
-		$whole = ltrim( $matches[1], '0' );
-		$whole = '' === $whole ? '0' : $whole;
-		$fraction = $matches[2] ?? '';
-
+		$fraction = rtrim( $matches[2] ?? '', '0' );
 		if ( strlen( $fraction ) > $precision ) {
-			$round_up = ( $fraction[ $precision ] ?? '0' ) >= '5';
-			$fraction = substr( $fraction, 0, $precision );
-			$digits   = $whole . $fraction;
-			if ( $round_up ) {
-				$digits = self::add_one( $digits );
-			}
-		} else {
-			$digits = $whole . str_pad( $fraction, $precision, '0' );
+			throw new InvalidArgumentException( "The amount {$display_amount} has more decimals than the wallet asset allows ({$precision})." );
 		}
 
-		$minor = ltrim( $digits, '0' );
-		if ( '' === $minor || ! preg_match( '/^[1-9]\d*$/', $minor ) ) {
-			throw new InvalidArgumentException( 'Amount must be a positive minor-unit integer.' );
+		$minor = ltrim( $matches[1] . str_pad( $fraction, $precision, '0' ), '0' );
+		if ( '' === $minor ) {
+			throw new InvalidArgumentException( 'Amount must be greater than zero.' );
 		}
 
 		return $minor;
-	}
-
-	private static function add_one( string $digits ): string {
-		if ( '' === $digits ) {
-			return '1';
-		}
-
-		$carry = 1;
-		$out   = '';
-		for ( $i = strlen( $digits ) - 1; $i >= 0; $i-- ) {
-			$sum   = (int) $digits[ $i ] + $carry;
-			$out   = (string) ( $sum % 10 ) . $out;
-			$carry = intdiv( $sum, 10 );
-		}
-
-		return $carry > 0 ? '1' . $out : $out;
 	}
 }
 
