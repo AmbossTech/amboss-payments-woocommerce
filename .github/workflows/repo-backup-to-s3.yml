@@ -1,11 +1,47 @@
 name: 📤 Daily Repo Backup to AWS S3
 
+# A copy of AmbossTech/.github's reusable backup workflow. This repository is
+# public, and a public repository cannot call a workflow in a private one.
+
 on:
   workflow_dispatch:
   schedule:
     - cron: '15 1 * * *' # Daily 1:15 AM UTC
 
-jobs:
-  call-reusable-backup:
-    uses: AmbossTech/.github/.github/workflows/repo-backup-to-s3.yml@main
+permissions:
+  id-token: write
+  contents: read
 
+jobs:
+  backup:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: backup-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6.0.2
+        with:
+          fetch-depth: 0
+
+      - name: Create git bundle backup
+        run: |
+          set -euo pipefail
+          BUNDLE_NAME="${GITHUB_REPOSITORY##*/}-$(date +'%Y%m%d-%H%M%S').bundle"
+          git bundle create "${BUNDLE_NAME}" --all
+          git bundle verify "${BUNDLE_NAME}"
+          echo "BUNDLE_NAME=${BUNDLE_NAME}" >> "$GITHUB_ENV"
+
+      - name: Configure AWS CLI
+        uses: aws-actions/configure-aws-credentials@v6.0.0
+        with:
+          role-to-assume: arn:aws:iam::564660956893:role/amboss-github-backups-role
+          aws-region: us-west-2
+
+      - name: Upload to S3
+        run: |
+          set -euo pipefail
+          S3_OBJECT="s3://amboss-github-backups/${GITHUB_REPOSITORY}/${BUNDLE_NAME}"
+          aws s3 cp "${BUNDLE_NAME}" "${S3_OBJECT}"
+          aws s3 ls "${S3_OBJECT}"
