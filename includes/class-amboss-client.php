@@ -20,6 +20,11 @@ final class Amboss_Client {
 		payment { transaction { create_receive(input: $input) { id status checkout { id url } } } }
 	}';
 
+	// Agent checkout needs the BOLT11 invoice. Human checkout keeps CREATE_RECEIVE.
+	private const CREATE_INVOICE = 'mutation CreateInvoice($input: CreateReceiveTransactionInput!) {
+		payment { transaction { create_receive(input: $input) { id status payment_request payment_hash expires_at amount { full_amount } } } }
+	}';
+
 	private string $api_url;
 	private string $api_key;
 
@@ -54,6 +59,18 @@ final class Amboss_Client {
 	}
 
 	/**
+	 * Same receive mutation as create_receive(), selecting the Lightning invoice
+	 * instead of the hosted checkout URL.
+	 *
+	 * @param array<string, mixed> $input CreateReceiveTransactionInput.
+	 * @return array<string, mixed>
+	 */
+	public function create_invoice( array $input ): array {
+		$data = $this->request( self::CREATE_INVOICE, array( 'input' => $input ) );
+		return $data['payment']['transaction']['create_receive'];
+	}
+
+	/**
 	 * @param array<string, mixed> $variables
 	 * @return array<string, mixed>
 	 * @throws RuntimeException On transport, HTTP or GraphQL errors.
@@ -64,8 +81,10 @@ final class Amboss_Client {
 			array(
 				'timeout' => 30,
 				'headers' => array(
-					'Content-Type' => 'application/json',
-					'x-api-key'    => $this->api_key,
+					'Content-Type'                 => 'application/json',
+					'x-api-key'                    => $this->api_key,
+					'apollographql-client-name'    => 'amboss-payments-woocommerce',
+					'apollographql-client-version' => AMBOSS_VERSION,
 				),
 				'body'    => wp_json_encode(
 					array(

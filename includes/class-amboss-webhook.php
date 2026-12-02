@@ -50,7 +50,28 @@ final class Amboss_Webhook {
 			return new WP_REST_Response( array( 'status' => 'ignored' ), 200 );
 		}
 
-		self::apply_event( $order, (string) ( $event['event_type'] ?? '' ), $data );
+		$event_type = (string) ( $event['event_type'] ?? '' );
+		if ( class_exists( 'Amboss_Agent' ) && 'yes' === $order->get_meta( Amboss_Agent::META_AGENT ) ) {
+			// An agent order can also be completed by an L402 replay or cancelled by
+			// the expiry sweep. All three take the same lock.
+			$order_id = $order->get_id();
+			$applied  = Amboss_Lock::run(
+				Amboss_Lock::order_key( $order_id ),
+				static function () use ( $order_id, $event_type, $data ): void {
+					$fresh = Amboss_Lock::fresh_order( $order_id );
+					if ( null !== $fresh ) {
+						self::apply_event( $fresh, $event_type, $data );
+					}
+				}
+			);
+			if ( ! $applied ) {
+				return new WP_REST_Response( array( 'error' => 'busy' ), 503 );
+			}
+
+			return new WP_REST_Response( array( 'status' => 'ok' ), 200 );
+		}
+
+		self::apply_event( $order, $event_type, $data );
 
 		return new WP_REST_Response( array( 'status' => 'ok' ), 200 );
 	}
@@ -79,6 +100,9 @@ final class Amboss_Webhook {
 	 */
 	private static function complete( WC_Order $order, string $transaction_id, bool $is_current, array $data ): void {
 		if ( $order->is_paid() ) {
+			if ( class_exists( 'Amboss_Agent' ) ) {
+				Amboss_Agent::tag_paid_order( $order );
+			}
 			return;
 		}
 
@@ -100,5 +124,8 @@ final class Amboss_Webhook {
 		}
 
 		$order->payment_complete( $transaction_id );
+		if ( class_exists( 'Amboss_Agent' ) ) {
+			Amboss_Agent::tag_paid_order( $order );
+		}
 	}
 }

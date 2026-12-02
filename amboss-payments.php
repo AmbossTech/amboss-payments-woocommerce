@@ -3,7 +3,7 @@
  * Plugin Name:          Amboss Payments for WooCommerce
  * Description:          Accept Bitcoin Lightning and Cash App payments through the Amboss hosted checkout.
  * x-release-please-start-version
- * Version:              0.1.0
+ * Version:              0.1.1
  * x-release-please-end
  * Requires at least:    6.4
  * Requires PHP:         7.4
@@ -17,7 +17,7 @@
 
 defined( 'ABSPATH' ) || exit;
 
-define( 'AMBOSS_VERSION', '0.1.0' ); // x-release-please-version
+define( 'AMBOSS_VERSION', '0.1.1' ); // x-release-please-version
 define( 'AMBOSS_PLUGIN_FILE', __FILE__ );
 
 require_once __DIR__ . '/includes/functions.php';
@@ -41,10 +41,16 @@ add_action(
 		}
 
 		require_once __DIR__ . '/includes/class-amboss-client.php';
+		require_once __DIR__ . '/includes/class-amboss-lock.php';
+		require_once __DIR__ . '/includes/class-amboss-l402.php';
+		require_once __DIR__ . '/includes/class-amboss-amounts.php';
+		require_once __DIR__ . '/includes/class-amboss-agent-api.php';
+		require_once __DIR__ . '/includes/class-amboss-agent.php';
 		require_once __DIR__ . '/includes/class-amboss-gateway.php';
 		require_once __DIR__ . '/includes/class-amboss-cash-app-gateway.php';
 		require_once __DIR__ . '/includes/class-amboss-webhook.php';
 		require_once __DIR__ . '/includes/class-amboss-discount.php';
+		Amboss_Agent::register();
 
 		add_filter(
 			'woocommerce_payment_gateways',
@@ -56,6 +62,33 @@ add_action(
 		);
 		add_action( 'rest_api_init', array( Amboss_Webhook::class, 'register_route' ) );
 		Amboss_Discount::register();
+	}
+);
+
+register_activation_hook(
+	__FILE__,
+	static function (): void {
+		if ( ! class_exists( 'WC_Payment_Gateway' ) ) {
+			return;
+		}
+		require_once __DIR__ . '/includes/class-amboss-l402.php';
+		require_once __DIR__ . '/includes/class-amboss-amounts.php';
+		require_once __DIR__ . '/includes/class-amboss-agent-api.php';
+		require_once __DIR__ . '/includes/class-amboss-agent.php';
+		Amboss_Agent::activate();
+	}
+);
+
+register_deactivation_hook(
+	__FILE__,
+	static function (): void {
+		if ( ! class_exists( 'Amboss_Agent' ) ) {
+			require_once __DIR__ . '/includes/class-amboss-l402.php';
+			require_once __DIR__ . '/includes/class-amboss-amounts.php';
+			require_once __DIR__ . '/includes/class-amboss-agent-api.php';
+			require_once __DIR__ . '/includes/class-amboss-agent.php';
+		}
+		Amboss_Agent::deactivate();
 	}
 );
 
