@@ -2,7 +2,7 @@
 /**
  * Plugin Name:          Amboss Payments for WooCommerce
  * Description:          Accept Bitcoin Lightning and Cash App payments through the Amboss hosted checkout.
- * Version:              0.1.1
+ * Version:              0.2.0
  * Requires at least:    6.4
  * Requires PHP:         7.4
  * Requires Plugins:     woocommerce
@@ -15,7 +15,7 @@
 
 defined( 'ABSPATH' ) || exit;
 
-define( 'AMBOSS_VERSION', '0.1.1' );
+define( 'AMBOSS_VERSION', '0.2.0' );
 define( 'AMBOSS_PLUGIN_FILE', __FILE__ );
 
 require_once __DIR__ . '/includes/functions.php';
@@ -42,7 +42,10 @@ add_action(
 		require_once __DIR__ . '/includes/class-amboss-lock.php';
 		require_once __DIR__ . '/includes/class-amboss-l402.php';
 		require_once __DIR__ . '/includes/class-amboss-amounts.php';
+		require_once __DIR__ . '/includes/class-amboss-agent-catalog.php';
+		require_once __DIR__ . '/includes/class-amboss-agent-activity.php';
 		require_once __DIR__ . '/includes/class-amboss-agent-api.php';
+		require_once __DIR__ . '/includes/class-amboss-agent-admin.php';
 		require_once __DIR__ . '/includes/class-amboss-agent.php';
 		require_once __DIR__ . '/includes/class-amboss-gateway.php';
 		require_once __DIR__ . '/includes/class-amboss-cash-app-gateway.php';
@@ -71,7 +74,10 @@ register_activation_hook(
 		}
 		require_once __DIR__ . '/includes/class-amboss-l402.php';
 		require_once __DIR__ . '/includes/class-amboss-amounts.php';
+		require_once __DIR__ . '/includes/class-amboss-agent-catalog.php';
+		require_once __DIR__ . '/includes/class-amboss-agent-activity.php';
 		require_once __DIR__ . '/includes/class-amboss-agent-api.php';
+		require_once __DIR__ . '/includes/class-amboss-agent-admin.php';
 		require_once __DIR__ . '/includes/class-amboss-agent.php';
 		Amboss_Agent::activate();
 	}
@@ -83,7 +89,10 @@ register_deactivation_hook(
 		if ( ! class_exists( 'Amboss_Agent' ) ) {
 			require_once __DIR__ . '/includes/class-amboss-l402.php';
 			require_once __DIR__ . '/includes/class-amboss-amounts.php';
+			require_once __DIR__ . '/includes/class-amboss-agent-catalog.php';
+			require_once __DIR__ . '/includes/class-amboss-agent-activity.php';
 			require_once __DIR__ . '/includes/class-amboss-agent-api.php';
+			require_once __DIR__ . '/includes/class-amboss-agent-admin.php';
 			require_once __DIR__ . '/includes/class-amboss-agent.php';
 		}
 		Amboss_Agent::deactivate();

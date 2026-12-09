@@ -29,6 +29,10 @@ final class Amboss_Agent {
 		add_action( self::CRON_HOOK, array( self::class, 'expire_orders' ) );
 		add_action( 'init', array( self::class, 'ensure_cron' ) );
 		add_action( 'woocommerce_admin_order_data_after_billing_address', array( self::class, 'admin_order_note' ) );
+		add_action( 'woocommerce_product_options_general_product_data', array( self::class, 'product_exclude_field' ) );
+		add_action( 'woocommerce_admin_process_product_object', array( self::class, 'save_product_exclude' ) );
+		Amboss_Agent_Order_List::register();
+		Amboss_Agent_Activity::register();
 	}
 
 	public static function activate(): void {
@@ -123,6 +127,7 @@ final class Amboss_Agent {
 			exit;
 		}
 
+		Amboss_Agent_Activity::record( 'views' );
 		status_header( 200 );
 		echo wp_json_encode( self::discovery_document() );
 		exit;
@@ -140,6 +145,24 @@ final class Amboss_Agent {
 		);
 		register_rest_route(
 			'amboss-agent/v1',
+			'/products/(?P<id>\d+)',
+			array(
+				'methods'             => 'GET',
+				'callback'            => array( self::class, 'rest_product' ),
+				'permission_callback' => '__return_true',
+			)
+		);
+		register_rest_route(
+			'amboss-agent/v1',
+			'/quote',
+			array(
+				'methods'             => 'POST',
+				'callback'            => array( self::class, 'rest_quote' ),
+				'permission_callback' => '__return_true',
+			)
+		);
+		register_rest_route(
+			'amboss-agent/v1',
 			'/checkout',
 			array(
 				'methods'             => 'POST',
@@ -147,10 +170,49 @@ final class Amboss_Agent {
 				'permission_callback' => '__return_true',
 			)
 		);
+		register_rest_route(
+			'amboss-agent/v1',
+			'/orders/(?P<id>\d+)',
+			array(
+				'methods'             => 'GET',
+				'callback'            => array( self::class, 'rest_order' ),
+				'permission_callback' => '__return_true',
+			)
+		);
 	}
 
 	public static function rest_catalog( WP_REST_Request $request ): WP_REST_Response {
 		return self::dispatch( 'GET', 'catalog', $request->get_query_params(), array() );
+	}
+
+	public static function rest_product( WP_REST_Request $request ): WP_REST_Response {
+		return self::dispatch( 'GET', 'product', array( 'id' => (string) $request->get_param( 'id' ) ), array() );
+	}
+
+	public static function rest_quote( WP_REST_Request $request ): WP_REST_Response {
+		$body = $request->get_json_params();
+		if ( ! is_array( $body ) ) {
+			$body = array();
+		}
+
+		return self::dispatch( 'POST', 'quote', $body, array(), self::client_ip() );
+	}
+
+	public static function rest_order( WP_REST_Request $request ): WP_REST_Response {
+		$token = (string) $request->get_param( 'token' );
+		if ( '' === $token ) {
+			$token = (string) $request->get_header( 'x-order-token' );
+		}
+
+		return self::dispatch(
+			'GET',
+			'order',
+			array(
+				'id'    => (string) $request->get_param( 'id' ),
+				'token' => $token,
+			),
+			array()
+		);
 	}
 
 	public static function rest_checkout( WP_REST_Request $request ): WP_REST_Response {
@@ -193,6 +255,32 @@ final class Amboss_Agent {
 		$order->update_meta_data( self::META_PAID_BY, 'AI agent' );
 		$order->add_order_note( __( 'Paid by AI agent', 'amboss-payments' ) );
 		$order->save();
+		Amboss_Agent_Activity::record( 'paid' );
+	}
+
+	public static function product_exclude_field(): void {
+		if ( ! function_exists( 'woocommerce_wp_checkbox' ) ) {
+			return;
+		}
+		woocommerce_wp_checkbox(
+			array(
+				'id'          => '_amboss_agent_exclude',
+				'label'       => __( 'AI agents', 'amboss-payments' ),
+				'description' => __( 'Exclude this product from the AI agent catalog. This can only force the product out. A product is listed only when you also pick its category.', 'amboss-payments' ),
+			)
+		);
+	}
+
+	/**
+	 * @param mixed $product
+	 */
+	public static function save_product_exclude( $product ): void {
+		if ( ! is_object( $product ) || ! method_exists( $product, 'update_meta_data' ) ) {
+			return;
+		}
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- WooCommerce checked the product nonce.
+		$excluded = isset( $_POST['_amboss_agent_exclude'] ) ? 'yes' : 'no';
+		$product->update_meta_data( '_amboss_agent_exclude', $excluded );
 	}
 
 	/**
@@ -278,7 +366,12 @@ final class Amboss_Agent {
 			(string) rest_url( 'amboss-agent/v1/catalog' ),
 			(string) rest_url( 'amboss-agent/v1/checkout' ),
 			(string) home_url( '/.well-known/amboss-agent' ),
-			self::INVOICE_TTL_SECONDS
+			self::INVOICE_TTL_SECONDS,
+			(string) rest_url( 'amboss-agent/v1/quote' ),
+			(string) rest_url( 'amboss-agent/v1/orders/{id}' ),
+			new Amboss_Agent_Rate_Limiter( new Amboss_Agent_Transient_Hits(), 100, HOUR_IN_SECONDS, 2000, 'quote|' ),
+			array( Amboss_Agent_Activity::class, 'record' ),
+			new Amboss_Agent_Transient_Hits()
 		);
 	}
 
@@ -286,10 +379,23 @@ final class Amboss_Agent {
 	 * @return array<string, mixed>
 	 */
 	private static function discovery_document(): array {
+		$meta = ( new Amboss_Agent_Wc_Orders() )->catalog_meta();
+		$ships = $meta['ships_to'] ?? array();
+		if ( ! is_array( $ships ) ) {
+			$ships = array();
+		}
+
 		return Amboss_Agent_Discovery::document(
 			(string) rest_url( 'amboss-agent/v1/catalog' ),
 			(string) rest_url( 'amboss-agent/v1/checkout' ),
-			(string) home_url( '/.well-known/amboss-agent' )
+			(string) home_url( '/.well-known/amboss-agent' ),
+			(string) rest_url( 'amboss-agent/v1/quote' ),
+			(string) rest_url( 'amboss-agent/v1/orders/{id}' ),
+			(string) ( $meta['currency'] ?? 'USD' ),
+			$ships,
+			true === ( $meta['list_in_directory'] ?? false ),
+			is_array( $meta['categories'] ?? null ) ? $meta['categories'] : array(),
+			(string) rest_url( 'amboss-agent/v1/products/{id}' )
 		);
 	}
 
@@ -397,7 +503,7 @@ final class Amboss_Agent_Wc_Orders implements Amboss_Agent_Order_Book {
 	private const EXPIRE_GRACE_SECONDS = 60;
 
 	public function products( int $page, int $per_page ): array {
-		if ( ! function_exists( 'wc_get_products' ) ) {
+		if ( ! function_exists( 'wc_get_products' ) || array() === self::selected_category_ids() ) {
 			return array(
 				'products'    => array(),
 				'total_pages' => 1,
@@ -406,11 +512,25 @@ final class Amboss_Agent_Wc_Orders implements Amboss_Agent_Order_Book {
 
 		$methods  = self::store_shipping_methods();
 		$currency = function_exists( 'get_woocommerce_currency' ) ? get_woocommerce_currency() : '';
-		$rows     = array();
-		$result   = wc_get_products(
+		$slugs    = array();
+		foreach ( self::selected_category_rows() as $category ) {
+			if ( '' !== $category['slug'] ) {
+				$slugs[] = $category['slug'];
+			}
+		}
+		if ( array() === $slugs ) {
+			return array(
+				'products'    => array(),
+				'total_pages' => 1,
+			);
+		}
+
+		$rows   = array();
+		$result = wc_get_products(
 			array(
 				'status'   => 'publish',
 				'type'     => array( 'simple' ),
+				'category' => $slugs,
 				'limit'    => $per_page,
 				'page'     => $page,
 				'paginate' => true,
@@ -420,7 +540,7 @@ final class Amboss_Agent_Wc_Orders implements Amboss_Agent_Order_Book {
 			)
 		);
 		foreach ( $result->products as $product ) {
-			if ( ! is_object( $product ) ) {
+			if ( ! is_object( $product ) || ! self::is_listed( $product ) ) {
 				continue;
 			}
 			$rows[] = self::map_product( $product, $currency, $methods );
@@ -437,7 +557,7 @@ final class Amboss_Agent_Wc_Orders implements Amboss_Agent_Order_Book {
 			return null;
 		}
 		$product = wc_get_product( (int) $id );
-		if ( ! is_object( $product ) || 'publish' !== $product->get_status() ) {
+		if ( ! is_object( $product ) || ! self::is_listed( $product ) ) {
 			return null;
 		}
 
@@ -448,34 +568,66 @@ final class Amboss_Agent_Wc_Orders implements Amboss_Agent_Order_Book {
 		);
 	}
 
+	public function price( array $items, ?array $shipping_address, ?array $billing_address = null ): array {
+		if ( ! function_exists( 'WC' ) ) {
+			throw new Amboss_Agent_Not_Buyable( "This order isn't agent-buyable yet." );
+		}
+
+		$previous = $this->isolate_cart();
+		try {
+			$this->fill_cart( '', $items, $shipping_address, $billing_address );
+			return $this->cart_totals();
+		} finally {
+			$this->restore_cart( $previous );
+		}
+	}
+
+	public function can_fulfill( Amboss_Agent_Order $order ): bool {
+		if ( ! in_array( $order->status, array( 'cancelled', 'failed' ), true ) ) {
+			return true;
+		}
+		if ( ! function_exists( 'wc_get_order' ) ) {
+			return false;
+		}
+		$wc = wc_get_order( (int) $order->id );
+		if ( ! $wc instanceof WC_Order ) {
+			return false;
+		}
+		foreach ( $wc->get_items() as $item ) {
+			if ( ! is_object( $item ) || ! method_exists( $item, 'get_product' ) ) {
+				return false;
+			}
+			$product = $item->get_product();
+			$qty     = (int) $item->get_quantity();
+			if ( ! is_object( $product ) || ! $product->is_purchasable() || ! $product->is_in_stock() ) {
+				return false;
+			}
+			if ( $product->managing_stock() && ! $product->backorders_allowed() && (int) $product->get_stock_quantity() < $qty ) {
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	public function catalog_meta(): array {
+		return array(
+			'currency'           => function_exists( 'get_woocommerce_currency' ) ? (string) get_woocommerce_currency() : '',
+			'ships_to'           => self::effective_ships_to(),
+			'categories'         => self::selected_category_rows(),
+			'list_in_directory'  => self::directory_enabled(),
+		);
+	}
+
 	public function create_pending( string $email, array $items, ?array $shipping_address, ?array $billing_address = null ): Amboss_Agent_Order {
 		if ( ! function_exists( 'WC' ) || ! function_exists( 'wc_create_order' ) ) {
 			throw new Amboss_Agent_Not_Buyable( "This order isn't agent-buyable yet." );
 		}
 
-		$previous       = $this->isolate_cart();
-		$needs_shipping = false;
-		$order          = null;
+		$previous = $this->isolate_cart();
+		$order    = null;
 		try {
-			WC()->session->set( 'chosen_payment_method', Amboss_Gateway::ID );
-			$this->place_customer( $email, $shipping_address, $billing_address );
-
-			foreach ( $items as $item ) {
-				$product = wc_get_product( (int) $item['product_id'] );
-				if ( is_object( $product ) && $product->needs_shipping() ) {
-					$needs_shipping = true;
-				}
-				$added = WC()->cart->add_to_cart( (int) $item['product_id'], (int) $item['quantity'] );
-				if ( ! $added ) {
-					throw new Amboss_Agent_Not_Buyable( "This product isn't agent-buyable yet." );
-				}
-			}
-
-			if ( $needs_shipping ) {
-				$this->choose_flat_rate();
-			}
-
-			WC()->cart->calculate_totals();
+			$needs_shipping = $this->fill_cart( $email, $items, $shipping_address, $billing_address );
 
 			$order = wc_create_order( array( 'customer_id' => 0 ) );
 			if ( is_wp_error( $order ) || ! $order instanceof WC_Order ) {
@@ -535,7 +687,7 @@ final class Amboss_Agent_Wc_Orders implements Amboss_Agent_Order_Book {
 			return null;
 		}
 
-		return new Amboss_Agent_Order(
+		$dto                         = new Amboss_Agent_Order(
 			(string) $order->get_id(),
 			(string) $order->get_order_key(),
 			(string) $order->get_status(),
@@ -553,10 +705,18 @@ final class Amboss_Agent_Wc_Orders implements Amboss_Agent_Order_Book {
 			'AI agent' === $order->get_meta( Amboss_Agent::META_PAID_BY ) ? 'Paid by AI agent' : '',
 			max( 1, (int) $order->get_meta( Amboss_Gateway::META_ATTEMPT ) )
 		);
+		$dto->needs_merchant_review = 'yes' === (string) $order->get_meta( '_amboss_needs_merchant_review' );
+
+		return $dto;
 	}
 
 	public function save( Amboss_Agent_Order $order ): void {
 		if ( ! function_exists( 'wc_get_order' ) ) {
+			return;
+		}
+
+		if ( $order->needs_merchant_review ) {
+			$this->flag_for_manual_refund( $order );
 			return;
 		}
 
@@ -598,8 +758,9 @@ final class Amboss_Agent_Wc_Orders implements Amboss_Agent_Order_Book {
 	}
 
 	/**
-	 * Runs under the order lock. The preimage proved the payment, so a pending,
-	 * failed or expired-and-cancelled order is completed, as the webhook does.
+	 * Runs under the order lock. The caller already checked that a cancelled
+	 * order can still be filled. A cancelled order whose stock is gone never
+	 * reaches this method.
 	 */
 	private function complete_paid( Amboss_Agent_Order $order ): void {
 		$wc = Amboss_Lock::fresh_order( (int) $order->id );
@@ -683,6 +844,103 @@ final class Amboss_Agent_Wc_Orders implements Amboss_Agent_Order_Book {
 	 * ends with the invoice, not after the store's hold time (60 minutes by
 	 * default), so an unpaid agent order does not keep stock from shoppers.
 	 */
+	private function flag_for_manual_refund( Amboss_Agent_Order $order ): void {
+		$done = Amboss_Lock::run(
+			Amboss_Lock::order_key( (int) $order->id ),
+			function () use ( $order ): void {
+				$wc = Amboss_Lock::fresh_order( (int) $order->id );
+				if ( null === $wc ) {
+					return;
+				}
+				if ( 'yes' === (string) $wc->get_meta( '_amboss_needs_merchant_review' ) ) {
+					$order->status                = (string) $wc->get_status();
+					$order->needs_merchant_review = true;
+					return;
+				}
+
+				$wc->update_meta_data( '_amboss_needs_merchant_review', 'yes' );
+				$wc->update_meta_data( '_amboss_manual_refund', 'yes' );
+				$note = __( 'Lightning payment received after this agent order was cancelled, and there is not enough stock to fill it. Refund the payment by hand. Do not ship this order.', 'amboss-payments' );
+				if ( ! $wc->has_status( 'on-hold' ) ) {
+					$wc->update_status( 'on-hold', $note );
+				} else {
+					$wc->add_order_note( $note );
+					$wc->save();
+				}
+				$this->email_merchant_refund( $wc );
+				$order->status                = 'on-hold';
+				$order->needs_merchant_review = true;
+			}
+		);
+		if ( ! $done ) {
+			throw new Amboss_Agent_Busy( 'Order is locked.' );
+		}
+	}
+
+	private function email_merchant_refund( WC_Order $order ): void {
+		if ( ! function_exists( 'wp_mail' ) || ! function_exists( 'get_option' ) ) {
+			return;
+		}
+		$to = (string) get_option( 'admin_email' );
+		if ( ! function_exists( 'is_email' ) || ! is_email( $to ) ) {
+			return;
+		}
+
+		$store = function_exists( 'get_bloginfo' ) ? wp_specialchars_decode( (string) get_bloginfo( 'name' ), ENT_QUOTES ) : '';
+		/* translators: 1: store name, 2: order number */
+		$subject = sprintf( __( '[%1$s] Agent order #%2$s needs a manual refund', 'amboss-payments' ), $store, $order->get_order_number() );
+		/* translators: %s: order number */
+		$body = sprintf( __( 'Order #%s was paid by an AI agent after it was cancelled, and there is not enough stock to fill it. Refund the payment by hand. Do not ship this order.', 'amboss-payments' ), $order->get_order_number() );
+		if ( method_exists( $order, 'get_edit_order_url' ) ) {
+			$body .= "\n\n" . $order->get_edit_order_url();
+		}
+		wp_mail( $to, $subject, $body );
+	}
+
+	/**
+	 * @param array<int, array{product_id: string, quantity: int}> $items
+	 * @param array<string, string>|null                           $shipping
+	 * @param array<string, string>|null                           $billing
+	 */
+	private function fill_cart( string $email, array $items, ?array $shipping, ?array $billing ): bool {
+		WC()->session->set( 'chosen_payment_method', Amboss_Gateway::ID );
+		$this->place_customer( $email, $shipping, $billing );
+
+		$needs_shipping = false;
+		foreach ( $items as $item ) {
+			$product = wc_get_product( (int) $item['product_id'] );
+			if ( is_object( $product ) && $product->needs_shipping() ) {
+				$needs_shipping = true;
+			}
+			$added = WC()->cart->add_to_cart( (int) $item['product_id'], (int) $item['quantity'] );
+			if ( ! $added ) {
+				throw new Amboss_Agent_Not_Buyable( "This product isn't agent-buyable yet." );
+			}
+		}
+
+		if ( $needs_shipping ) {
+			$this->choose_flat_rate();
+		}
+		WC()->cart->calculate_totals();
+
+		return $needs_shipping;
+	}
+
+	/**
+	 * @return array{currency: string, subtotal: string, shipping: string, tax: string, total: string}
+	 */
+	private function cart_totals(): array {
+		$decimals = function_exists( 'wc_get_price_decimals' ) ? wc_get_price_decimals() : 2;
+
+		return array(
+			'currency' => function_exists( 'get_woocommerce_currency' ) ? (string) get_woocommerce_currency() : '',
+			'subtotal' => (string) wc_format_decimal( WC()->cart->get_subtotal(), $decimals ),
+			'shipping' => (string) wc_format_decimal( WC()->cart->get_shipping_total(), $decimals ),
+			'tax'      => (string) wc_format_decimal( WC()->cart->get_total_tax(), $decimals ),
+			'total'    => (string) wc_format_decimal( WC()->cart->get_total( 'edit' ), 2 ),
+		);
+	}
+
 	private function hold_stock( WC_Order $order ): void {
 		if ( ! function_exists( 'wc_reserve_stock_for_order' ) ) {
 			return;
@@ -772,7 +1030,247 @@ final class Amboss_Agent_Wc_Orders implements Amboss_Agent_Order_Book {
 			'needs_shipping'    => $needs_shipping,
 			'needs_tax_address' => ! $needs_shipping && self::taxes_by_customer_address() && (bool) $product->is_taxable(),
 			'shipping_methods'  => $needs_shipping ? $shipping_methods : array(),
+			'description'       => self::plain_text( (string) ( $product->get_description() ?: $product->get_short_description() ) ),
+			'sku'               => (string) $product->get_sku(),
+			'url'               => method_exists( $product, 'get_permalink' ) ? (string) $product->get_permalink() : '',
+			'image'             => self::image_url( $product ),
+			'categories'        => self::product_categories( $product ),
+			'excluded'          => 'yes' === (string) $product->get_meta( '_amboss_agent_exclude' ),
 		);
+	}
+
+	private static function is_listed( object $product ): bool {
+		if ( ! method_exists( $product, 'get_status' ) || 'publish' !== $product->get_status() ) {
+			return false;
+		}
+		if ( ! method_exists( $product, 'get_type' ) || 'simple' !== $product->get_type() ) {
+			return false;
+		}
+		$excluded = 'yes' === (string) $product->get_meta( '_amboss_agent_exclude' );
+		$ids      = array_map( 'intval', (array) $product->get_category_ids() );
+
+		return Amboss_Agent_Catalog::visible( $ids, self::selected_category_ids(), $excluded );
+	}
+
+	/**
+	 * @return int[]
+	 */
+	private static function selected_category_ids(): array {
+		$settings = get_option( Amboss_Gateway::SETTINGS_OPTION, array() );
+		if ( ! is_array( $settings ) ) {
+			return array();
+		}
+		$ids = array();
+		foreach ( (array) ( $settings['agent_categories'] ?? array() ) as $id ) {
+			if ( preg_match( '/^\d+$/', (string) $id ) && (int) $id > 0 ) {
+				$ids[] = (int) $id;
+			}
+		}
+
+		return array_values( array_unique( $ids ) );
+	}
+
+	/**
+	 * @return array<int, array{id: string, name: string, slug: string}>
+	 */
+	private static function selected_category_rows(): array {
+		$rows = array();
+		foreach ( self::selected_category_ids() as $id ) {
+			if ( ! function_exists( 'get_term' ) ) {
+				continue;
+			}
+			$term = get_term( $id, 'product_cat' );
+			if ( ! is_object( $term ) || ( function_exists( 'is_wp_error' ) && is_wp_error( $term ) ) ) {
+				continue;
+			}
+			$rows[] = array(
+				'id'   => (string) $term->term_id,
+				'name' => (string) $term->name,
+				'slug' => (string) $term->slug,
+			);
+		}
+
+		return $rows;
+	}
+
+	/**
+	 * @return array<int, array{id: string, name: string, slug: string}>
+	 */
+	private static function product_categories( object $product ): array {
+		$rows = array();
+		if ( ! method_exists( $product, 'get_category_ids' ) || ! function_exists( 'get_term' ) ) {
+			return $rows;
+		}
+		foreach ( (array) $product->get_category_ids() as $id ) {
+			$term = get_term( (int) $id, 'product_cat' );
+			if ( ! is_object( $term ) || ( function_exists( 'is_wp_error' ) && is_wp_error( $term ) ) ) {
+				continue;
+			}
+			$rows[] = array(
+				'id'   => (string) $term->term_id,
+				'name' => (string) $term->name,
+				'slug' => (string) $term->slug,
+			);
+		}
+
+		return $rows;
+	}
+
+	private static function directory_enabled(): bool {
+		$settings = get_option( Amboss_Gateway::SETTINGS_OPTION, array() );
+		return is_array( $settings ) && 'yes' === ( $settings['agent_directory'] ?? 'no' );
+	}
+
+	/**
+	 * @return string[]
+	 */
+	private static function effective_ships_to(): array {
+		$zones = self::shipping_zone_countries();
+		return Amboss_Agent_Catalog::ships_to( self::selected_ship_countries(), $zones['countries'], $zones['rest_of_world'] );
+	}
+
+	/**
+	 * Missing setting means the countries the store already sells to.
+	 *
+	 * @return string[]
+	 */
+	private static function selected_ship_countries(): array {
+		$settings = get_option( Amboss_Gateway::SETTINGS_OPTION, array() );
+		$store    = self::store_country_codes();
+		if ( ! is_array( $settings ) || ! array_key_exists( 'agent_ships_to', $settings ) ) {
+			return $store;
+		}
+		$picked = array();
+		foreach ( (array) $settings['agent_ships_to'] as $code ) {
+			$code = strtoupper( (string) $code );
+			if ( preg_match( '/^[A-Z]{2}$/', $code ) ) {
+				$picked[] = $code;
+			}
+		}
+
+		return array_values( array_unique( $picked ) );
+	}
+
+	/**
+	 * @return string[]
+	 */
+	private static function store_country_codes(): array {
+		if ( ! function_exists( 'WC' ) || ! is_object( WC()->countries ) || ! method_exists( WC()->countries, 'get_allowed_countries' ) ) {
+			return array();
+		}
+		$countries = WC()->countries->get_allowed_countries();
+		if ( ! is_array( $countries ) ) {
+			return array();
+		}
+
+		return array_keys( $countries );
+	}
+
+	/**
+	 * @return array{countries: string[], rest_of_world: bool}
+	 */
+	private static function shipping_zone_countries(): array {
+		if ( ! class_exists( 'WC_Shipping_Zones' ) ) {
+			return array(
+				'countries'      => array(),
+				'rest_of_world'  => true,
+			);
+		}
+
+		$countries = array();
+		$rest      = false;
+		$zones     = WC_Shipping_Zones::get_zones();
+		$zones[]   = array(
+			'zone_id'          => 0,
+			'zone_locations'   => array(),
+			'shipping_methods' => ( new WC_Shipping_Zone( 0 ) )->get_shipping_methods( true ),
+		);
+		foreach ( $zones as $zone ) {
+			if ( ! self::zone_has_agent_shipping( $zone['shipping_methods'] ?? array() ) ) {
+				continue;
+			}
+			$zone_id = (int) ( $zone['zone_id'] ?? $zone['id'] ?? 0 );
+			if ( 0 === $zone_id ) {
+				$rest = true;
+				continue;
+			}
+			foreach ( $zone['zone_locations'] ?? array() as $location ) {
+				foreach ( self::location_countries( $location ) as $code ) {
+					$countries[] = $code;
+				}
+			}
+		}
+
+		return array(
+			'countries'     => array_values( array_unique( $countries ) ),
+			'rest_of_world' => $rest,
+		);
+	}
+
+	/**
+	 * @param mixed $methods
+	 */
+	private static function zone_has_agent_shipping( $methods ): bool {
+		if ( ! is_array( $methods ) ) {
+			return false;
+		}
+		foreach ( $methods as $method ) {
+			if ( ! is_object( $method ) ) {
+				continue;
+			}
+			$id      = (string) ( $method->id ?? '' );
+			$enabled = method_exists( $method, 'is_enabled' ) ? (bool) $method->is_enabled() : true;
+			if ( $enabled && in_array( $id, array( 'flat_rate', 'free_shipping' ), true ) ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * @param mixed $location
+	 * @return string[]
+	 */
+	private static function location_countries( $location ): array {
+		$type = is_object( $location ) ? (string) ( $location->type ?? '' ) : (string) ( is_array( $location ) ? ( $location['type'] ?? '' ) : '' );
+		$code = is_object( $location ) ? (string) ( $location->code ?? '' ) : (string) ( is_array( $location ) ? ( $location['code'] ?? '' ) : '' );
+		if ( 'country' === $type && preg_match( '/^[A-Z]{2}$/', $code ) ) {
+			return array( $code );
+		}
+		if ( 'state' === $type && preg_match( '/^([A-Z]{2}):/', $code, $matches ) ) {
+			return array( $matches[1] );
+		}
+		if ( 'continent' === $type && function_exists( 'WC' ) && is_object( WC()->countries ) && method_exists( WC()->countries, 'get_continents' ) ) {
+			$continents = WC()->countries->get_continents();
+			$found      = is_array( $continents ) ? ( $continents[ $code ]['countries'] ?? array() ) : array();
+			return array_values( array_filter( array_map( 'strval', (array) $found ) ) );
+		}
+
+		return array();
+	}
+
+	private static function plain_text( string $html ): string {
+		$text = function_exists( 'wp_strip_all_tags' ) ? wp_strip_all_tags( $html ) : strip_tags( $html );
+		$text = trim( (string) preg_replace( '/\s+/', ' ', (string) $text ) );
+		if ( strlen( $text ) > 5000 ) {
+			$text = substr( $text, 0, 5000 );
+		}
+
+		return $text;
+	}
+
+	private static function image_url( object $product ): ?string {
+		if ( ! method_exists( $product, 'get_image_id' ) || ! function_exists( 'wp_get_attachment_url' ) ) {
+			return null;
+		}
+		$id = (int) $product->get_image_id();
+		if ( $id < 1 ) {
+			return null;
+		}
+		$url = wp_get_attachment_url( $id );
+
+		return is_string( $url ) && '' !== $url ? $url : null;
 	}
 
 	private static function taxes_by_customer_address(): bool {
