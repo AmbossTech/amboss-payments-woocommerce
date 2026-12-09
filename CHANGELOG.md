@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.0
+
+### Features
+
+* Add an opt-in agent catalog for simple products: richer catalog records, product detail with `input_schema`, a stateless 10-minute quote, and order status. Nothing is listed until the merchant picks categories.
+* Add shipping-country settings, a per-product exclude box, and an off-by-default Amazap directory flag on the manifest.
+* Show an AI agent label and filter on WooCommerce orders (HPOS and legacy storage), and 7- and 30-day activity totals on the plugin settings page.
+* Keep a paid replay from completing an already-cancelled order when the stock is gone. The order is held for a manual refund.
+
 ## [0.1.1](https://github.com/AmbossTech/amboss-payments-woocommerce/compare/v0.1.0...v0.1.1) (2026-11-25)
 
 

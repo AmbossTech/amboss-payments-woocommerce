@@ -100,7 +100,36 @@ class Amboss_Gateway extends WC_Payment_Gateway {
 				'type'        => 'checkbox',
 				'label'       => __( 'Let AI agents buy from this store', 'amboss-payments' ),
 				'default'     => 'no',
-				'description' => __( 'Optional. Lets an AI agent list products and pay with Lightning (L402). Uses the API key, wallet, and webhook on this page. No extra key to paste.', 'amboss-payments' ),
+				'description' => __( 'Optional. Lets an AI agent list products and pay with Lightning (L402). Uses the API key, wallet, and webhook on this page. No extra key to paste. Nothing is listed until you pick categories below.', 'amboss-payments' ),
+			),
+			'agent_panel'                 => array(
+				'title' => __( 'AI agent catalog', 'amboss-payments' ),
+				'type'  => 'amboss_agent_panel',
+			),
+			'agent_categories'            => array(
+				'title'       => __( 'Categories', 'amboss-payments' ),
+				'type'        => 'multiselect',
+				'class'       => 'wc-enhanced-select',
+				'css'         => 'width: 400px;',
+				'options'     => array(),
+				'default'     => array(),
+				'description' => __( 'Product categories sold to AI agents. Leave this empty and nothing is listed. A product can only be forced out, from its own product page.', 'amboss-payments' ),
+			),
+			'agent_ships_to'              => array(
+				'title'       => __( 'Shipping countries', 'amboss-payments' ),
+				'type'        => 'multiselect',
+				'class'       => 'wc-enhanced-select',
+				'css'         => 'width: 400px;',
+				'options'     => array(),
+				'default'     => array(),
+				'description' => __( 'Countries agents may ship to. Defaults to the countries this store already sells to. The manifest lists a country only when a flat-rate or free-shipping zone covers it.', 'amboss-payments' ),
+			),
+			'agent_directory'             => array(
+				'title'       => __( 'Directory listing', 'amboss-payments' ),
+				'type'        => 'checkbox',
+				'label'       => __( 'List this store in the Amazap directory', 'amboss-payments' ),
+				'default'     => 'no',
+				'description' => __( 'Off by default. When this is on, the manifest says the store may be listed. It does not send customer details anywhere. High-risk stores should leave it off.', 'amboss-payments' ),
 			),
 			'api_key'                     => array(
 				'title'       => __( 'API key', 'amboss-payments' ),
@@ -141,7 +170,128 @@ class Amboss_Gateway extends WC_Payment_Gateway {
 
 	public function admin_options(): void {
 		$this->form_fields['style_id'] = array_merge( $this->form_fields['style_id'], $this->checkout_style_choices() );
+		$this->form_fields['agent_categories']['options'] = $this->agent_category_options();
+		$this->form_fields['agent_ships_to']['options']   = $this->agent_country_options();
+		if ( ! isset( $this->settings['agent_ships_to'] ) ) {
+			$this->form_fields['agent_ships_to']['default'] = array_keys( $this->form_fields['agent_ships_to']['options'] );
+		}
 		parent::admin_options();
+	}
+
+	/**
+	 * @param mixed $value
+	 * @return string[]
+	 */
+	public function validate_agent_categories_field( string $key, $value ): array {
+		unset( $key );
+		$ids = array();
+		foreach ( (array) $value as $id ) {
+			if ( preg_match( '/^\d+$/', (string) $id ) && (int) $id > 0 ) {
+				$ids[] = (string) (int) $id;
+			}
+		}
+
+		return array_values( array_unique( $ids ) );
+	}
+
+	/**
+	 * @param mixed $value
+	 * @return string[]
+	 */
+	public function validate_agent_ships_to_field( string $key, $value ): array {
+		unset( $key );
+		$codes = array();
+		foreach ( (array) $value as $code ) {
+			$code = strtoupper( trim( (string) $code ) );
+			if ( preg_match( '/^[A-Z]{2}$/', $code ) ) {
+				$codes[] = $code;
+			}
+		}
+
+		return array_values( array_unique( $codes ) );
+	}
+
+	/**
+	 * Read-only manifest link, the privacy statement, and the activity counters.
+	 *
+	 * @param array<string, mixed> $data
+	 */
+	public function generate_amboss_agent_panel_html( string $key, array $data ): string {
+		unset( $key );
+		$manifest = function_exists( 'home_url' ) ? home_url( '/.well-known/amboss-agent' ) : '';
+		$empty    = array(
+			'views'    => 0,
+			'quotes'   => 0,
+			'payments' => 0,
+			'paid'     => 0,
+		);
+		$totals   = class_exists( 'Amboss_Agent_Activity' ) ? Amboss_Agent_Activity::totals( time() ) : array(
+			7  => $empty,
+			30 => $empty,
+		);
+		$labels   = array(
+			'views'    => __( 'Views', 'amboss-payments' ),
+			'quotes'   => __( 'Quotes requested', 'amboss-payments' ),
+			'payments' => __( 'Payments requested', 'amboss-payments' ),
+			'paid'     => __( 'Orders paid', 'amboss-payments' ),
+		);
+		$rows     = '';
+		foreach ( $labels as $metric => $label ) {
+			$rows .= '<tr><td>' . esc_html( $label ) . '</td><td>' . (int) ( $totals[7][ $metric ] ?? 0 ) . '</td><td>' . (int) ( $totals[30][ $metric ] ?? 0 ) . '</td></tr>';
+		}
+
+		$privacy = __( 'Amboss only handles the payment. Your customers\' name, email, shipping address and the items they buy go straight to your own store and are saved on your WooCommerce order. Amboss receives the amount, your wallet and an order number, nothing else.', 'amboss-payments' );
+		$title   = (string) ( $data['title'] ?? '' );
+
+		return '<tr valign="top"><th scope="row" class="titledesc">' . esc_html( $title ) . '</th><td class="forminp">'
+			. '<p>' . esc_html( $privacy ) . '</p>'
+			. '<p><label>' . esc_html__( 'Manifest URL', 'amboss-payments' ) . '<br />'
+			. '<input type="text" readonly="readonly" class="large-text" value="' . esc_attr( $manifest ) . '" /></label></p>'
+			. '<p>' . esc_html__( 'Agent activity. Views count requests, not visitors.', 'amboss-payments' ) . '</p>'
+			. '<table class="widefat striped" style="max-width:32em"><thead><tr><th></th><th>'
+			. esc_html__( 'Last 7 days', 'amboss-payments' ) . '</th><th>'
+			. esc_html__( 'Last 30 days', 'amboss-payments' ) . '</th></tr></thead><tbody>'
+			. $rows
+			. '</tbody></table></td></tr>';
+	}
+
+	/**
+	 * @return array<string, string>
+	 */
+	private function agent_category_options(): array {
+		if ( ! function_exists( 'get_terms' ) ) {
+			return array();
+		}
+		$terms = get_terms(
+			array(
+				'taxonomy'   => 'product_cat',
+				'hide_empty' => false,
+			)
+		);
+		if ( ! is_array( $terms ) ) {
+			return array();
+		}
+		$options = array();
+		foreach ( $terms as $term ) {
+			if ( ! is_object( $term ) ) {
+				continue;
+			}
+			$options[ (string) $term->term_id ] = (string) $term->name;
+		}
+
+		return $options;
+	}
+
+	/**
+	 * @return array<string, string>
+	 */
+	private function agent_country_options(): array {
+		if ( ! function_exists( 'WC' ) || ! is_object( WC()->countries ) || ! method_exists( WC()->countries, 'get_allowed_countries' ) ) {
+			return array();
+		}
+		$countries = WC()->countries->get_allowed_countries();
+
+		return is_array( $countries ) ? $countries : array();
 	}
 
 	/**

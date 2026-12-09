@@ -89,26 +89,43 @@ Turn on **Let AI agents buy from this store** on the Bitcoin Lightning settings 
 
 No new API key, wallet, or secret. The plugin writes an L402 signing secret into `wp_options` the first time you enable the box. Agents pay the same Amboss wallet, and the existing webhook still marks the order paid.
 
-With the box on:
+The main checkbox does not list products by itself. Pick one or more **Categories**. Only published simple products in those categories are listed. On a product, **Exclude this product from the AI agent catalog** can force that product out. It cannot force a product in. **Shipping countries** defaults to the countries the store already sells to, and the manifest keeps a country only when a flat-rate or free-shipping zone covers it. **List this store in the Amazap directory** is off until you turn it on. That checkbox only sets `list_in_directory` on the manifest.
 
-1. `GET /.well-known/amboss-agent` describes the L402 checkout.
-2. `GET /wp-json/amboss-agent/v1/catalog` lists purchasable products (`id`, `name`, `price`, `currency`, `stock`, `type`, `required_inputs`), 100 per page. Use `?page=<n>&per_page=<1-100>`, and follow `next` until it is `null`.
-3. `POST /wp-json/amboss-agent/v1/checkout` with `email` and `items`. Add `shipping_address` for physical goods. Add `billing_address` (at least `country`) when `required_inputs` asks for it: that is a taxable digital product in a store that taxes by customer address. WooCommerce calculates tax and shipping, and holds the stock until the order is paid or cancelled. The response is HTTP 402 with `WWW-Authenticate: L402 macaroon="...", invoice="..."`.
-4. The agent pays the Lightning invoice, then repeats the POST with `Authorization: L402 <macaroon>:<preimage>`. The store checks the macaroon and that `sha256(preimage)` matches the invoice payment hash, marks the order paid once, tags it **Paid by AI agent**, and returns download links for downloadable products. The replay also works after the invoice expiry, because only a paid invoice gives a preimage. HTTP 503 means the order is being updated: retry the same request.
+Amboss only handles the payment. Your customers' name, email, shipping address and the items they buy go straight to your own store and are saved on your WooCommerce order. Amboss receives the amount, your wallet and an order number, nothing else.
 
-v1 sells simple downloadable or virtual products, and simple physical products that ship by **flat rate** or **free shipping**. Anything else is HTTP 422. Unpaid agent orders are cancelled after the invoice expires. New pending orders are rate limited: 20 per IP and 200 for the store, per hour. Behind a reverse proxy every request has the proxy's IP. If you trust your proxy, return the client IP from the `amboss_agent_client_ip` filter.
+With the box on and at least one category selected:
+
+1. `GET /.well-known/amboss-agent` describes the L402 checkout. It adds `quote`, `products`, `orders`, `currency`, `ships_to`, `categories`, and `list_in_directory` to the existing document.
+2. `GET /wp-json/amboss-agent/v1/catalog` lists purchasable products. The original fields stay (`id`, `name`, `price`, `currency`, `stock`, `type`, `required_inputs`). Each record also has `description`, `sku`, `url`, `image`, `in_stock`, `categories`, and `input_schema`. Optional filters: `category` (id or slug) and `in_stock=1`. Out-of-stock products are never listed. 100 per page. Use `?page=<n>&per_page=<1-100>`, and follow `next` until it is `null`.
+3. `GET /wp-json/amboss-agent/v1/products/{id}` returns one product, including `input_schema` (a JSON Schema for `email`, `items`, and `shipping_address` or `billing_address` when that product needs it).
+4. `POST /wp-json/amboss-agent/v1/quote` with `items` and, for physical goods, `shipping_address`. WooCommerce prices shipping and tax. The response is a signed `quote_id` valid for 10 minutes. No order is created and no stock is held.
+5. `POST /wp-json/amboss-agent/v1/checkout` with `email` and `items`. Add `shipping_address` for physical goods. Add `billing_address` (at least `country`) when `required_inputs` asks for it. Pass `quote_id` when you have one: checkout prices the cart again and returns HTTP 409 with a new quote if the quote is expired or the total moved. Checkout without `quote_id` still works. WooCommerce holds the stock until the order is paid or cancelled. The response is HTTP 402 with `WWW-Authenticate: L402 macaroon="...", invoice="..."` and an `order_token`.
+6. The agent pays the Lightning invoice, then repeats the POST with `Authorization: L402 <macaroon>:<preimage>`. The store checks the macaroon and that `sha256(preimage)` matches the invoice payment hash, marks the order paid once, tags it **Paid by AI agent**, and returns download links for downloadable products. The replay also works after the invoice expiry when the stock can still be filled. If the order was already cancelled and the stock is gone, the order is put on hold for a manual refund and `needs_merchant_review` is true. HTTP 503 means the order is being updated: retry the same request.
+7. `GET /wp-json/amboss-agent/v1/orders/{id}?token=<order_token>` returns the status. The token is the `order_token` from checkout.
+
+The store sells simple downloadable or virtual products, and simple physical products that ship by **flat rate** or **free shipping**, in USD. Anything else is HTTP 422. Unpaid agent orders are cancelled after the invoice expires. New pending orders are rate limited: 20 per IP and 200 for the store, per hour. Quotes are separate and higher: 100 per IP and 2,000 for the store, per hour. One product can have at most 20 open holds at a time. Behind a reverse proxy every request has the proxy's IP. If you trust your proxy, return the client IP from the `amboss_agent_client_ip` filter.
+
+Agent orders show an **AI agent** label on the WooCommerce orders list and on the order screen, and the list has an **AI agent orders** filter. The same Bitcoin Lightning settings page shows views, quotes requested, payments requested, and orders paid for the last 7 and 30 days. Views count requests, not visitors. The totals are daily counts with no IP addresses or customer details.
 
 ```bash
 curl -s https://shop.example/.well-known/amboss-agent
 
 curl -s https://shop.example/wp-json/amboss-agent/v1/catalog
 
+curl -s https://shop.example/wp-json/amboss-agent/v1/products/123
+
+curl -s -X POST https://shop.example/wp-json/amboss-agent/v1/quote \
+  -H 'Content-Type: application/json' \
+  -d '{"items":[{"product_id":123,"quantity":1}],"shipping_address":{"address_1":"1 Market St","city":"San Francisco","state":"CA","postcode":"94105","country":"US"}}'
+
 curl -si -X POST https://shop.example/wp-json/amboss-agent/v1/checkout \
   -H 'Content-Type: application/json' \
-  -d '{"email":"buyer@example.com","items":[{"product_id":123,"quantity":1}]}'
+  -d '{"email":"buyer@example.com","quote_id":"<quote_id>","items":[{"product_id":123,"quantity":1}],"shipping_address":{"address_1":"1 Market St","city":"San Francisco","state":"CA","postcode":"94105","country":"US"}}'
 
 curl -s -X POST https://shop.example/wp-json/amboss-agent/v1/checkout \
   -H 'Authorization: L402 <macaroon>:<hex-preimage>'
+
+curl -s 'https://shop.example/wp-json/amboss-agent/v1/orders/456?token=<order_token>'
 ```
 
 The Amboss discount, when you set one, applies to these orders too. The store still has to be USD, and the API key, wallet, and webhook from the steps above still have to be in place.
