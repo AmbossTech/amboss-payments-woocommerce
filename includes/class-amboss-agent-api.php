@@ -86,6 +86,15 @@ final class Amboss_Agent_Order {
 	/** @var bool */
 	public $needs_merchant_review = false;
 
+	/** @var string */
+	public $subtotal = '';
+
+	/** @var string */
+	public $shipping = '';
+
+	/** @var string */
+	public $tax = '';
+
 	/**
 	 * @param array<int, array{product_id: string, name: string, url: string}> $downloads
 	 */
@@ -731,8 +740,132 @@ final class Amboss_Agent_Api {
 	 * @param array<string, mixed> $query
 	 */
 	private function order_status( array $query ): Amboss_Agent_Http {
-		$id    = trim( (string) ( $query['id'] ?? '' ) );
-		$token = trim( (string) ( $query['token'] ?? '' ) );
+		$order = $this->authorized_order( trim( (string) ( $query['id'] ?? '' ) ), trim( (string) ( $query['token'] ?? '' ) ) );
+		if ( $order instanceof Amboss_Agent_Http ) {
+			return $order;
+		}
+
+		return new Amboss_Agent_Http( 200, $this->status_body( $order ) );
+	}
+
+	/**
+	 * Read a signed quote without creating another one. The claims bind items
+	 * and totals. They do not include the address or the email.
+	 */
+	public function read_quote( string $token ): Amboss_Agent_Http {
+		if ( '' === $this->signing_secret ) {
+			return $this->error( 500, 'misconfigured', 'Agent checkout is not available.' );
+		}
+
+		try {
+			$claims = Amboss_Agent_Quote::verify( $this->signing_secret, $token, (int) call_user_func( $this->now ) );
+		} catch ( Amboss_Agent_Quote_Exception $exception ) {
+			$code = 'quote_expired' === $exception->getMessage() ? 'quote_expired' : 'quote_invalid';
+			return $this->error( 409, $code, 'quote_expired' === $code ? 'This quote has expired.' : 'This quote was rejected.' );
+		}
+
+		return new Amboss_Agent_Http( 200, $claims );
+	}
+
+	/**
+	 * Order fields a UCP response may show. No email and no street address.
+	 */
+	public function order_facts( string $id, string $token ): Amboss_Agent_Http {
+		$order = $this->authorized_order( $id, $token );
+		if ( $order instanceof Amboss_Agent_Http ) {
+			return $order;
+		}
+
+		$body                    = $this->status_body( $order );
+		$body['items']           = $order->items;
+		$body['subtotal']        = $order->subtotal;
+		$body['shipping']        = $order->shipping;
+		$body['tax']             = $order->tax;
+		$body['needs_shipping']  = (bool) $order->needs_shipping;
+
+		return new Amboss_Agent_Http( 200, $body );
+	}
+
+	/**
+	 * Re-issue the L402 macaroon for an order that already has an invoice.
+	 * Does not call Amboss again.
+	 */
+	public function payment_challenge( string $id, string $token ): Amboss_Agent_Http {
+		$order = $this->authorized_order( $id, $token );
+		if ( $order instanceof Amboss_Agent_Http ) {
+			return $order;
+		}
+		if ( $order->is_paid() || $order->needs_merchant_review ) {
+			return new Amboss_Agent_Http( 200, $this->status_body( $order ) );
+		}
+		if ( '' === $order->payment_request || '' === $order->payment_hash || '' === $order->minor_amount || $order->expires_at < 1 ) {
+			return $this->error( 409, 'payment_unavailable', 'This checkout has no Lightning invoice.' );
+		}
+
+		try {
+			$issued = Amboss_L402_Token::issue(
+				$this->signing_secret,
+				$order->id,
+				$order->minor_amount,
+				$order->currency,
+				$order->payment_hash,
+				$order->expires_at,
+				$order->payment_request
+			);
+		} catch ( Amboss_L402_Exception $exception ) {
+			return $this->error( 502, 'invoice_failed', 'Could not create a Lightning invoice.' );
+		}
+
+		return new Amboss_Agent_Http(
+			402,
+			array(
+				'order_id'     => $order->id,
+				'status'       => 'pending',
+				'currency'     => $order->currency,
+				'total'        => $order->total,
+				'minor_amount' => $order->minor_amount,
+				'payment_hash' => $order->payment_hash,
+				'invoice'      => $order->payment_request,
+				'expires_at'   => gmdate( 'c', $order->expires_at ),
+				'macaroon'     => $issued['macaroon'],
+				'order_token'  => $this->order_token( $order->id ),
+			),
+			array(
+				'WWW-Authenticate' => $issued['header'],
+				'Content-Type'     => 'application/json',
+			)
+		);
+	}
+
+	/**
+	 * Cancel an unpaid checkout. Paid orders stay as they are.
+	 */
+	public function cancel_pending( string $id, string $token ): Amboss_Agent_Http {
+		$order = $this->authorized_order( $id, $token );
+		if ( $order instanceof Amboss_Agent_Http ) {
+			return $order;
+		}
+		if ( in_array( $order->status, array( 'cancelled', 'canceled', 'failed' ), true ) ) {
+			return new Amboss_Agent_Http( 200, $this->status_body( $order ) );
+		}
+		if ( $order->is_paid() || 'refunded' === $order->status || $order->needs_merchant_review ) {
+			return $this->error( 409, 'order_closed', 'This checkout can no longer be canceled.' );
+		}
+
+		$order->status = 'cancelled';
+		try {
+			$this->orders->save( $order );
+		} catch ( Amboss_Agent_Busy $exception ) {
+			return $this->busy();
+		}
+
+		return new Amboss_Agent_Http( 200, $this->status_body( $order ) );
+	}
+
+	/**
+	 * @return Amboss_Agent_Order|Amboss_Agent_Http
+	 */
+	private function authorized_order( string $id, string $token ) {
 		if ( '' === $this->signing_secret || '' === $token ) {
 			return $this->error( 401, 'invalid_token', 'A valid order token is required.' );
 		}
@@ -747,7 +880,7 @@ final class Amboss_Agent_Api {
 			return $this->error( 404, 'not_found', 'Order not found.' );
 		}
 
-		return new Amboss_Agent_Http( 200, $this->status_body( $order ) );
+		return $order;
 	}
 
 	/**

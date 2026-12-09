@@ -335,5 +335,102 @@ function test_pre_http_request_rejects_buyer_data_on_the_amboss_call(): void {
 	assert( true === $saw_amboss, 'an Amboss request was recorded' );
 }
 
+function test_ucp_purchase_does_not_hand_the_buyer_to_the_issuer(): void {
+	require_once __DIR__ . '/../includes/class-amboss-agent-ucp.php';
+
+	$pii    = privacy_pii();
+	$orders = new Amboss_Agent_Memory_Orders();
+	$issuer = new Amboss_Agent_Recording_Issuer( 6, agent_hash() );
+	$api    = agent_api( $orders, $issuer );
+	$ucp    = new Amboss_Agent_Ucp(
+		$api,
+		array(
+			'name'        => 'Test Store',
+			'home_url'    => 'https://shop.example/',
+			'profile_url' => 'https://shop.example/.well-known/ucp',
+			'mcp_url'     => 'https://shop.example/wp-json/amboss-agent/v1/ucp/mcp',
+			'categories'  => array(),
+			'policies'    => array(),
+		)
+	);
+	$address = array(
+		'street_address'   => $pii['address'],
+		'address_locality' => 'Springfield',
+		'address_region'   => 'OR',
+		'postal_code'      => '97403',
+		'address_country'  => 'US',
+		'first_name'       => $pii['name'],
+	);
+	$cart    = $ucp->call(
+		'create_cart',
+		array(
+			'cart' => array(
+				'line_items'  => array(
+					array(
+						'item'     => array( 'id' => '2' ),
+						'quantity' => 1,
+					),
+				),
+				'fulfillment' => array(
+					'methods' => array(
+						array( 'destinations' => array( $address ) ),
+					),
+				),
+			),
+		)
+	);
+	check_same( 200, $cart->status, 'ucp privacy cart' );
+	privacy_assert_clean( (string) $cart->body['result']['structuredContent']['id'], 'ucp cart id' );
+
+	$created = $ucp->call(
+		'create_checkout',
+		array(
+			'checkout' => array(
+				'buyer'       => array(
+					'email'      => $pii['email'],
+					'first_name' => $pii['name'],
+				),
+				'line_items'  => array(
+					array(
+						'item'     => array( 'id' => '2' ),
+						'quantity' => 1,
+					),
+				),
+				'fulfillment' => array(
+					'methods' => array(
+						array(
+							'type'         => 'shipping',
+							'destinations' => array( $address ),
+						),
+					),
+				),
+			),
+		)
+	);
+	check_same( 200, $created->status, 'ucp privacy checkout' );
+	$view = $created->body['result']['structuredContent'];
+	privacy_assert_clean( (string) $view['id'], 'ucp checkout id' );
+	privacy_assert_clean( (string) $view['order_token'], 'ucp order token' );
+
+	$challenge = $ucp->call(
+		'complete_checkout',
+		array(
+			'id'          => $view['id'],
+			'order_token' => $view['order_token'],
+		)
+	);
+	check_same( 200, $challenge->status, 'ucp privacy challenge' );
+	$config = $challenge->body['result']['structuredContent']['ucp']['payment_handlers']['dev.amboss.lightning_l402'][0]['config'];
+	privacy_assert_clean( (string) $config['macaroon'], 'ucp macaroon' );
+	privacy_assert_clean( (string) $config['bolt11'], 'ucp bolt11' );
+
+	check_same( 1, count( $issuer->calls ), 'ucp one invoice' );
+	privacy_assert_clean( (string) json_encode( $issuer->calls ), 'ucp issuer arguments' );
+	check_same( array( 'order_id', 'source' ), array_keys( $issuer->calls[0]['metadata'] ), 'ucp issuer metadata keys' );
+	check_same( 'agent', $issuer->calls[0]['metadata']['source'], 'ucp issuer source' );
+	assert( false === strpos( (string) $issuer->calls[0]['description'], '@' ) );
+}
+
 test_api_purchase_does_not_hand_the_buyer_to_the_issuer();
+test_ucp_purchase_does_not_hand_the_buyer_to_the_issuer();
 test_pre_http_request_rejects_buyer_data_on_the_amboss_call();

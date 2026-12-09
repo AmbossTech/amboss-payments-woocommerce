@@ -45,6 +45,7 @@ add_action(
 		require_once __DIR__ . '/includes/class-amboss-agent-catalog.php';
 		require_once __DIR__ . '/includes/class-amboss-agent-activity.php';
 		require_once __DIR__ . '/includes/class-amboss-agent-api.php';
+		require_once __DIR__ . '/includes/class-amboss-agent-ucp.php';
 		require_once __DIR__ . '/includes/class-amboss-agent-admin.php';
 		require_once __DIR__ . '/includes/class-amboss-agent.php';
 		require_once __DIR__ . '/includes/class-amboss-gateway.php';
@@ -77,6 +78,7 @@ register_activation_hook(
 		require_once __DIR__ . '/includes/class-amboss-agent-catalog.php';
 		require_once __DIR__ . '/includes/class-amboss-agent-activity.php';
 		require_once __DIR__ . '/includes/class-amboss-agent-api.php';
+		require_once __DIR__ . '/includes/class-amboss-agent-ucp.php';
 		require_once __DIR__ . '/includes/class-amboss-agent-admin.php';
 		require_once __DIR__ . '/includes/class-amboss-agent.php';
 		Amboss_Agent::activate();
@@ -92,6 +94,7 @@ register_deactivation_hook(
 			require_once __DIR__ . '/includes/class-amboss-agent-catalog.php';
 			require_once __DIR__ . '/includes/class-amboss-agent-activity.php';
 			require_once __DIR__ . '/includes/class-amboss-agent-api.php';
+			require_once __DIR__ . '/includes/class-amboss-agent-ucp.php';
 			require_once __DIR__ . '/includes/class-amboss-agent-admin.php';
 			require_once __DIR__ . '/includes/class-amboss-agent.php';
 		}

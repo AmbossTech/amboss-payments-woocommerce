@@ -130,6 +130,16 @@ curl -s 'https://shop.example/wp-json/amboss-agent/v1/orders/456?token=<order_to
 
 The Amboss discount, when you set one, applies to these orders too. The store still has to be USD, and the API key, wallet, and webhook from the steps above still have to be in place.
 
+### Universal Commerce Protocol
+
+When the agent catalog is on and **List this store in the Amazap directory** is checked, the store also speaks [UCP 2026-08-25](https://ucp.dev/2026-08-25/specification/overview/):
+
+- `GET /.well-known/ucp` is the business profile.
+- `POST /wp-json/amboss-agent/v1/ucp/mcp` is the MCP endpoint (`search_catalog`, `lookup_catalog`, `get_product`, cart, checkout, `get_order`, `ask_business`).
+- `GET /agents.md` and `GET /llms.txt` describe the profile, the categories, and Lightning payment.
+
+Payment is the `lightning_l402` handler. `complete_checkout` returns a macaroon and a BOLT11 invoice. The agent pays it and calls `complete_checkout` again with credential `macaroon:preimage`. Cart ids are the same signed quotes as `POST /quote`. With either the catalog or the directory opt-in off, those UCP URLs are HTTP 404. `/.well-known/amboss-agent` is unchanged. If WooCommerce core is already serving UCP, this plugin does not register `/.well-known/ucp` or the MCP tools.
+
 ## Development
 
 ```bash

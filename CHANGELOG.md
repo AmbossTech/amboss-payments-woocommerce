@@ -8,6 +8,7 @@
 * Add shipping-country settings, a per-product exclude box, and an off-by-default Amazap directory flag on the manifest.
 * Show an AI agent label and filter on WooCommerce orders (HPOS and legacy storage), and 7- and 30-day activity totals on the plugin settings page.
 * Keep a paid replay from completing an already-cancelled order when the stock is gone. The order is held for a manual refund.
+* Speak Universal Commerce Protocol 2026-08-25 when the agent catalog is listed in the directory: `/.well-known/ucp`, an MCP endpoint, `/agents.md`, and `/llms.txt`. Checkout completes with Lightning (`lightning_l402`). The surfaces stay hidden when the directory opt-in is off, and they are not registered when WooCommerce core already serves UCP.
 
 ## [0.1.1](https://github.com/AmbossTech/amboss-payments-woocommerce/compare/v0.1.0...v0.1.1) (2026-11-25)
 

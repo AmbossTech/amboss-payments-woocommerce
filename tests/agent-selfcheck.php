@@ -270,6 +270,9 @@ final class Amboss_Agent_Memory_Orders implements Amboss_Agent_Order_Book {
 				'quantity'   => (int) $item['quantity'],
 			);
 		}
+		$order->subtotal = $this->format_cents( $totals['subtotal'] );
+		$order->shipping = $this->format_cents( $totals['shipping'] );
+		$order->tax      = $this->format_cents( $totals['tax'] );
 		$this->orders[ $order->id ] = $order;
 		++$this->creates;
 

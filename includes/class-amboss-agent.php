@@ -22,9 +22,12 @@ final class Amboss_Agent {
 
 	public static function register(): void {
 		add_action( 'init', array( self::class, 'register_rewrite' ) );
+		add_action( 'init', array( self::class, 'maybe_flush_ucp_rewrites' ), 20 );
 		add_filter( 'query_vars', array( self::class, 'query_vars' ) );
 		add_action( 'parse_request', array( self::class, 'maybe_discovery' ) );
+		add_action( 'parse_request', array( self::class, 'maybe_ucp' ) );
 		add_filter( 'redirect_canonical', array( self::class, 'skip_canonical_redirect' ) );
+		Amboss_Agent_Ucp_Core::register_payment_handler();
 		add_action( 'rest_api_init', array( self::class, 'register_routes' ) );
 		add_action( self::CRON_HOOK, array( self::class, 'expire_orders' ) );
 		add_action( 'init', array( self::class, 'ensure_cron' ) );
@@ -86,6 +89,32 @@ final class Amboss_Agent {
 
 	public static function register_rewrite(): void {
 		add_rewrite_rule( '^\.well-known/amboss-agent/?$', 'index.php?amboss_agent=1', 'top' );
+		if ( ! class_exists( 'Amboss_Agent_Ucp_Core' ) || Amboss_Agent_Ucp_Core::present() ) {
+			return;
+		}
+		add_rewrite_rule( '^\.well-known/ucp/?$', 'index.php?amboss_ucp=profile', 'top' );
+		add_rewrite_rule( '^agents\.md$', 'index.php?amboss_ucp=agents', 'top' );
+		add_rewrite_rule( '^llms\.txt$', 'index.php?amboss_ucp=llms', 'top' );
+	}
+
+	/**
+	 * Flush once when UCP rules are added, and again if WooCommerce core UCP appears.
+	 */
+	public static function maybe_flush_ucp_rewrites(): void {
+		if ( ! function_exists( 'get_option' ) || ! function_exists( 'update_option' ) || ! function_exists( 'flush_rewrite_rules' ) ) {
+			return;
+		}
+		if ( ! class_exists( 'Amboss_Agent_Ucp_Core' ) ) {
+			return;
+		}
+		$present = Amboss_Agent_Ucp_Core::present() ? 'yes' : 'no';
+		$marker  = 'ucp-2026-08-25-' . $present;
+		if ( (string) get_option( 'amboss_ucp_rewrite', '' ) === $marker ) {
+			return;
+		}
+		update_option( 'amboss_ucp_rewrite', $marker, false );
+		self::register_rewrite();
+		flush_rewrite_rules( false );
 	}
 
 	/**
@@ -94,6 +123,7 @@ final class Amboss_Agent {
 	 */
 	public static function query_vars( array $vars ): array {
 		$vars[] = 'amboss_agent';
+		$vars[] = 'amboss_ucp';
 		return $vars;
 	}
 
@@ -102,7 +132,7 @@ final class Amboss_Agent {
 	 * @return mixed
 	 */
 	public static function skip_canonical_redirect( $redirect ) {
-		if ( self::is_discovery_request() ) {
+		if ( self::is_discovery_request() || '' !== self::ucp_request_kind() ) {
 			return false;
 		}
 		return $redirect;
@@ -179,6 +209,35 @@ final class Amboss_Agent {
 				'permission_callback' => '__return_true',
 			)
 		);
+		if ( self::ucp_open() ) {
+			register_rest_route(
+				'amboss-agent/v1',
+				'/ucp/mcp',
+				array(
+					'methods'             => 'POST',
+					'callback'            => array( self::class, 'rest_ucp_mcp' ),
+					'permission_callback' => '__return_true',
+				)
+			);
+		}
+	}
+
+	public static function rest_ucp_mcp( WP_REST_Request $request ): WP_REST_Response {
+		$result = ( new Amboss_Agent_Ucp( self::api(), Amboss_Agent_Ucp_Store::current() ) )->handle_body(
+			(string) $request->get_body(),
+			self::client_ip(),
+			(string) $request->get_header( 'ucp-agent' )
+		);
+		if ( 202 === $result->status ) {
+			return new WP_REST_Response( null, 202 );
+		}
+
+		$response = new WP_REST_Response( $result->body, $result->status );
+		foreach ( $result->headers as $name => $value ) {
+			$response->header( $name, $value );
+		}
+
+		return $response;
 	}
 
 	public static function rest_catalog( WP_REST_Request $request ): WP_REST_Response {
@@ -324,6 +383,69 @@ final class Amboss_Agent {
 		}
 
 		return 1 === preg_match( '#/\.well-known/amboss-agent$#', untrailingslashit( $path ) );
+	}
+
+	public static function ucp_request_kind(): string {
+		if ( function_exists( 'get_query_var' ) ) {
+			$kind = (string) get_query_var( 'amboss_ucp' );
+			if ( in_array( $kind, array( 'profile', 'agents', 'llms' ), true ) ) {
+				return $kind;
+			}
+		}
+
+		$path = parse_url( (string) ( $_SERVER['REQUEST_URI'] ?? '' ), PHP_URL_PATH );
+		if ( ! is_string( $path ) ) {
+			return '';
+		}
+		$path = untrailingslashit( $path );
+		if ( 1 === preg_match( '#/\.well-known/ucp$#', $path ) ) {
+			return 'profile';
+		}
+		if ( 1 === preg_match( '#/agents\.md$#', $path ) ) {
+			return 'agents';
+		}
+		if ( 1 === preg_match( '#/llms\.txt$#', $path ) ) {
+			return 'llms';
+		}
+
+		return '';
+	}
+
+	/**
+	 * UCP discovery is absent unless the catalog is listed in the directory.
+	 * An empty 404 matches a store where these files were never installed.
+	 */
+	public static function maybe_ucp( $wp ): void {
+		unset( $wp );
+		$kind = self::ucp_request_kind();
+		if ( '' === $kind ) {
+			return;
+		}
+		if ( ! class_exists( 'Amboss_Agent_Ucp' ) || Amboss_Agent_Ucp_Core::present() ) {
+			return;
+		}
+		if ( 200 !== Amboss_Agent_Ucp::discovery_status( self::enabled(), self::directory_enabled() ) ) {
+			status_header( 404 );
+			exit;
+		}
+
+		nocache_headers();
+		$store = Amboss_Agent_Ucp_Store::current();
+		if ( 'profile' === $kind ) {
+			header( 'Content-Type: application/json; charset=' . get_option( 'blog_charset' ) );
+			status_header( 200 );
+			echo wp_json_encode( Amboss_Agent_Ucp::profile( $store ) );
+			exit;
+		}
+
+		header( 'Content-Type: text/markdown; charset=' . get_option( 'blog_charset' ) );
+		status_header( 200 );
+		echo Amboss_Agent_Ucp::agents_markdown( $store );
+		exit;
+	}
+
+	private static function ucp_open(): bool {
+		return class_exists( 'Amboss_Agent_Ucp' ) && 200 === Amboss_Agent_Ucp::discovery_status( self::enabled(), self::directory_enabled() );
 	}
 
 	/**
@@ -658,7 +780,7 @@ final class Amboss_Agent_Wc_Orders implements Amboss_Agent_Order_Book {
 			$this->hold_stock( $order );
 			$order->update_status( 'pending', __( 'Awaiting Lightning payment from an AI agent.', 'amboss-payments' ) );
 
-			return new Amboss_Agent_Order(
+			$dto = new Amboss_Agent_Order(
 				(string) $order->get_id(),
 				(string) $order->get_order_key(),
 				'pending',
@@ -667,6 +789,9 @@ final class Amboss_Agent_Wc_Orders implements Amboss_Agent_Order_Book {
 				$needs_shipping,
 				$email
 			);
+			self::hydrate_order( $dto, $order );
+
+			return $dto;
 		} catch ( Throwable $exception ) {
 			// Cancelling also releases any stock held for the order.
 			if ( null !== $order && $order->get_id() ) {
@@ -706,8 +831,42 @@ final class Amboss_Agent_Wc_Orders implements Amboss_Agent_Order_Book {
 			max( 1, (int) $order->get_meta( Amboss_Gateway::META_ATTEMPT ) )
 		);
 		$dto->needs_merchant_review = 'yes' === (string) $order->get_meta( '_amboss_needs_merchant_review' );
+		self::hydrate_order( $dto, $order );
 
 		return $dto;
+	}
+
+	/**
+	 * Line items and the tax breakdown, for UCP order reads. No address.
+	 */
+	private static function hydrate_order( Amboss_Agent_Order $dto, WC_Order $order ): void {
+		$items = array();
+		foreach ( $order->get_items() as $item ) {
+			if ( ! is_object( $item ) || ! method_exists( $item, 'get_product_id' ) ) {
+				continue;
+			}
+			$items[] = array(
+				'product_id' => (string) $item->get_product_id(),
+				'quantity'   => method_exists( $item, 'get_quantity' ) ? (int) $item->get_quantity() : 1,
+			);
+		}
+		$dto->items = $items;
+		if ( method_exists( $order, 'get_subtotal' ) ) {
+			$dto->subtotal = self::display_money( $order->get_subtotal() );
+			$dto->shipping = self::display_money( $order->get_shipping_total() );
+			$dto->tax      = self::display_money( $order->get_total_tax() );
+		}
+	}
+
+	/**
+	 * @param mixed $amount
+	 */
+	private static function display_money( $amount ): string {
+		if ( function_exists( 'wc_format_decimal' ) ) {
+			return (string) wc_format_decimal( $amount, 2 );
+		}
+
+		return number_format( (float) $amount, 2, '.', '' );
 	}
 
 	public function save( Amboss_Agent_Order $order ): void {
