@@ -66,8 +66,54 @@ final class Amboss_Client {
 	 * @return array<string, mixed>
 	 */
 	public function create_invoice( array $input ): array {
+		self::assert_no_buyer_fields( $input );
 		$data = $this->request( self::CREATE_INVOICE, array( 'input' => $input ) );
 		return $data['payment']['transaction']['create_receive'];
+	}
+
+	/**
+	 * Agent invoices use this mutation. Refuse buyer fields and order-key URLs
+	 * before the request is sent. Human checkout uses create_receive() instead.
+	 *
+	 * @param mixed $value
+	 */
+	private static function assert_no_buyer_fields( $value ): void {
+		if ( is_string( $value ) ) {
+			if ( false !== strpos( $value, '?key=' ) || false !== strpos( $value, '&key=' ) ) {
+				throw new InvalidArgumentException( 'Invoice must not include an order-key URL.' );
+			}
+			if ( preg_match( '/[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}/i', $value ) ) {
+				throw new InvalidArgumentException( 'Invoice must not include an email address.' );
+			}
+			return;
+		}
+		if ( ! is_array( $value ) ) {
+			return;
+		}
+
+		$forbidden = array(
+			'checkout',
+			'success_url',
+			'return_url',
+			'email',
+			'phone',
+			'first_name',
+			'last_name',
+			'address',
+			'address_1',
+			'address_2',
+			'billing',
+			'shipping',
+			'billing_address',
+			'shipping_address',
+			'customer',
+		);
+		foreach ( $value as $key => $child ) {
+			if ( is_string( $key ) && in_array( strtolower( $key ), $forbidden, true ) ) {
+				throw new InvalidArgumentException( 'Invoice must not include buyer details.' );
+			}
+			self::assert_no_buyer_fields( $child );
+		}
 	}
 
 	/**

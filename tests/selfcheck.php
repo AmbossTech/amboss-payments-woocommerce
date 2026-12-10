@@ -27,5 +27,6 @@ expect_throws( fn() => amboss_verify_webhook( 'whsec_test', $body, $signature, $
 expect_throws( fn() => amboss_verify_webhook( 'whsec_test', $body, 'zz', $timestamp, 1700000100 ), 'invalid_signature_format' );
 
 require __DIR__ . '/agent-selfcheck.php';
+require __DIR__ . '/checkout-selfcheck.php';
 
 echo "ok\n";

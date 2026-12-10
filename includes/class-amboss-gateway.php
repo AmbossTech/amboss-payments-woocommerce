@@ -199,11 +199,18 @@ class Amboss_Gateway extends WC_Payment_Gateway {
 	}
 
 	/**
+	 * Classic checkout and the Store API (block checkout) both call this method.
+	 *
 	 * @param int $order_id
-	 * @return array{result: string, redirect?: string}
+	 * @return array{result: string, redirect?: string, bolt11?: string, payment_hash?: string, expires_at?: string, message?: string}
 	 */
 	public function process_payment( $order_id ): array {
-		$order   = wc_get_order( $order_id );
+		$order = wc_get_order( $order_id );
+		// The header only selects this response and the order note. It is not a credential.
+		if ( $order instanceof WC_Order && $this->is_agent_checkout() ) {
+			return $this->process_agent_payment( $order );
+		}
+
 		$attempt = (int) $order->get_meta( self::META_ATTEMPT ) + 1;
 		$total   = wc_format_decimal( $order->get_total(), 2 );
 
@@ -246,6 +253,92 @@ class Amboss_Gateway extends WC_Payment_Gateway {
 			'result'   => 'success',
 			'redirect' => $checkout_url,
 		);
+	}
+
+	/**
+	 * Store API checkout for an AI agent: a Lightning invoice and no redirect.
+	 * WooCommerce merges this array into payment_result.payment_details.
+	 *
+	 * @return array{result: string, bolt11?: string, payment_hash?: string, expires_at?: string, message?: string}
+	 */
+	private function process_agent_payment( WC_Order $order ): array {
+		try {
+			$this->assert_order_is_agent_buyable( $order );
+			$attempt = (int) $order->get_meta( self::META_ATTEMPT ) + 1;
+			$invoice = $this->create_agent_invoice(
+				$order,
+				'wc-' . $order->get_id() . '-' . $attempt,
+				Amboss_Agent::INVOICE_TTL_SECONDS
+			);
+		} catch ( Amboss_Agent_Not_Buyable $error ) {
+			wc_add_notice( $error->getMessage(), 'error' );
+			return array(
+				'result'  => 'failure',
+				'message' => $error->getMessage(),
+			);
+		} catch ( Throwable $error ) {
+			$this->log_error( "Agent invoice failed for order {$order->get_id()}", $error );
+			wc_add_notice( __( 'The payment could not be started. Please try again.', 'amboss-payments' ), 'error' );
+			return array( 'result' => 'failure' );
+		}
+
+		$total = wc_format_decimal( $order->get_total(), 2 );
+		$order->update_meta_data( self::META_ATTEMPT, $attempt );
+		$order->update_meta_data( self::META_TRANSACTION_ID, $invoice['id'] );
+		$order->update_meta_data( self::META_ORDER_TOTAL, $total );
+		$order->update_meta_data( Amboss_Agent::META_AGENT, 'yes' );
+		/* translators: %s: Amboss transaction ID */
+		$order->add_order_note( sprintf( __( 'AI agent checkout. Amboss invoice %s. Awaiting Lightning payment.', 'amboss-payments' ), $invoice['id'] ) );
+		$order->save();
+
+		return array(
+			'result'       => 'success',
+			'bolt11'       => $invoice['payment_request'],
+			'payment_hash' => $invoice['payment_hash'],
+			'expires_at'   => $invoice['expires_at'],
+		);
+	}
+
+	/**
+	 * True only when the merchant enabled agent checkout and this request
+	 * sends X-Amboss-Agent. The header value is ignored.
+	 */
+	private function is_agent_checkout(): bool {
+		if ( 'yes' !== $this->get_option( Amboss_Agent_Settings::OPTION ) ) {
+			return false;
+		}
+
+		$header = '';
+		if ( isset( $_SERVER['HTTP_X_AMBOSS_AGENT'] ) ) {
+			$header = wp_unslash( $_SERVER['HTTP_X_AMBOSS_AGENT'] );
+		} elseif ( isset( $_SERVER['REDIRECT_HTTP_X_AMBOSS_AGENT'] ) ) {
+			$header = wp_unslash( $_SERVER['REDIRECT_HTTP_X_AMBOSS_AGENT'] );
+		}
+		if ( is_array( $header ) ) {
+			return false;
+		}
+
+		return '' !== trim( (string) $header );
+	}
+
+	private function assert_order_is_agent_buyable( WC_Order $order ): void {
+		$orders = new Amboss_Agent_Wc_Orders();
+		$seen   = false;
+		foreach ( $order->get_items() as $item ) {
+			$product_id = is_object( $item ) && method_exists( $item, 'get_product_id' ) ? (string) $item->get_product_id() : '';
+			if ( '' === $product_id || '0' === $product_id ) {
+				throw new Amboss_Agent_Not_Buyable( "This product isn't agent-buyable yet." );
+			}
+			$seen    = true;
+			$product = $orders->product( $product_id );
+			if ( null === $product ) {
+				throw new Amboss_Agent_Not_Buyable( "This product isn't agent-buyable yet." );
+			}
+			Amboss_Agent_Policy::assert_buyable( $product );
+		}
+		if ( ! $seen ) {
+			throw new Amboss_Agent_Not_Buyable( "This product isn't agent-buyable yet." );
+		}
 	}
 
 	public function webhook_secret(): string {
@@ -301,6 +394,8 @@ class Amboss_Gateway extends WC_Payment_Gateway {
 				)
 			),
 		);
+		// No checkout, success_url, or return_url: those carry the order key.
+		$this->assert_agent_payload( $input, $order );
 
 		$transaction = $this->client()->create_invoice( $input );
 		if ( ! is_array( $transaction ) ) {
@@ -466,6 +561,9 @@ class Amboss_Gateway extends WC_Payment_Gateway {
 	}
 
 	/**
+	 * Hosted-checkout URLs for a human shopper. success_url and return_url include
+	 * the WooCommerce order key. Agent invoices must not call this method.
+	 *
 	 * @return array<string, string>
 	 */
 	private function checkout_input( WC_Order $order ): array {
@@ -510,6 +608,53 @@ class Amboss_Gateway extends WC_Payment_Gateway {
 
 	private function client(): Amboss_Client {
 		return new Amboss_Client( self::API_URL, $this->get_option( 'api_key' ) );
+	}
+
+	/**
+	 * The invoice body may contain the amount, the wallet, the store name, the
+	 * order number, and metadata (wc_order_id, source). Nothing else about the buyer.
+	 *
+	 * @param array<string, mixed> $input
+	 */
+	private function assert_agent_payload( array $input, WC_Order $order ): void {
+		$encoded = wp_json_encode( $input );
+		if ( ! is_string( $encoded ) ) {
+			throw new RuntimeException( 'Agent invoice payload could not be encoded.' );
+		}
+		if ( false !== strpos( $encoded, '?key=' ) || false !== strpos( $encoded, '&key=' ) ) {
+			throw new RuntimeException( 'Agent invoice must not include an order-key URL.' );
+		}
+
+		$store       = wp_specialchars_decode( get_bloginfo( 'name' ), ENT_QUOTES );
+		$description = (string) ( $input['description'] ?? '' );
+		// Names are checked outside the "Store - Order #N" description, so a
+		// last name of "Order" does not collide with that sentence.
+		$outside = str_replace( $description, '', $encoded );
+		$fields  = array(
+			array( (string) $order->get_billing_email(), $encoded ),
+			array( (string) $order->get_billing_phone(), $encoded ),
+			array( (string) $order->get_billing_address_1(), $encoded ),
+			array( (string) $order->get_billing_address_2(), $encoded ),
+			array( (string) $order->get_shipping_address_1(), $encoded ),
+			array( (string) $order->get_shipping_address_2(), $encoded ),
+			array( (string) $order->get_billing_city(), $outside ),
+			array( (string) $order->get_shipping_city(), $outside ),
+			array( (string) $order->get_order_key(), $encoded ),
+			array( (string) $order->get_billing_first_name(), $outside ),
+			array( (string) $order->get_billing_last_name(), $outside ),
+			array( (string) $order->get_shipping_first_name(), $outside ),
+			array( (string) $order->get_shipping_last_name(), $outside ),
+		);
+		foreach ( $fields as $field ) {
+			$needle   = trim( $field[0] );
+			$haystack = $field[1];
+			if ( strlen( $needle ) < 4 || ( '' !== $store && false !== strpos( $store, $needle ) ) ) {
+				continue;
+			}
+			if ( false !== strpos( $haystack, $needle ) ) {
+				throw new RuntimeException( 'Agent invoice must not include buyer details.' );
+			}
+		}
 	}
 
 	private function log_error( string $message, ?Throwable $error ): void {

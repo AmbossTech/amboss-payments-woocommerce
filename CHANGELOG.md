@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.0
+
+### Features
+
+* AI agents can check out through the WooCommerce Store API. With **Let AI agents buy from this store** on, a request that sends `X-Amboss-Agent` gets a Lightning invoice (`bolt11`, `payment_hash`, `expires_at`) in the checkout response instead of a hosted-checkout redirect. The invoice sent to Amboss does not include the buyer's address, name, email, phone, or any URL that carries the WooCommerce order key.
+
 ## [0.1.1](https://github.com/AmbossTech/amboss-payments-woocommerce/compare/v0.1.0...v0.1.1) (2026-11-25)
 
 
