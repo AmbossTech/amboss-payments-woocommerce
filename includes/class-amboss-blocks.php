@@ -6,7 +6,8 @@ use Automattic\WooCommerce\Blocks\Payments\Integrations\AbstractPaymentMethodTyp
 
 /**
  * Shows an Amboss gateway in the block-based checkout. The classic checkout
- * uses the gateway class directly.
+ * and the Store API both charge the order through Amboss_Gateway::process_payment().
+ * This class only registers the payment method.
  */
 final class Amboss_Blocks extends AbstractPaymentMethodType {
 

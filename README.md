@@ -113,6 +113,58 @@ curl -s -X POST https://shop.example/wp-json/amboss-agent/v1/checkout \
 
 The Amboss discount, when you set one, applies to these orders too. The store still has to be USD, and the API key, wallet, and webhook from the steps above still have to be in place.
 
+## AI agent checkout via the Store API
+
+The same checkbox also lets an agent buy through WooCommerce's own Store API. The agent builds a cart, then `POST /wp-json/wc/store/v1/checkout` with `payment_method` set to `amboss` and the header `X-Amboss-Agent`. The header is a label: it does not change the price, and it is not a credential. WooCommerce prices the cart. The response has no redirect. `payment_result.payment_details` includes `bolt11`, `payment_hash`, and `expires_at`.
+
+The plugin does not send Amboss the buyer's address, name, email, phone, or any URL containing the WooCommerce order key (`?key=`). WooCommerce still returns that order key to the buyer in the checkout response. The order is still completed by the signed webhook. A paid agent order gets the note **Paid by AI agent**, and **WooCommerce → Orders** can filter those orders.
+
+`/wp-json/amboss-agent/v1/checkout` (L402) is unchanged.
+
+The first cart response returns `Cart-Token` and `Nonce`. Send both on the later calls.
+
+```bash
+curl -si -X POST https://shop.example/wp-json/wc/store/v1/cart/add-item \
+  -H 'Content-Type: application/json' \
+  -d '{"id":123,"quantity":1}'
+
+curl -s -X POST https://shop.example/wp-json/wc/store/v1/cart/update-customer \
+  -H 'Content-Type: application/json' \
+  -H 'Cart-Token: <cart-token>' \
+  -H 'Nonce: <nonce>' \
+  -d '{"billing_address":{"first_name":"Ada","last_name":"Lovelace","address_1":"1 Market St","city":"San Francisco","state":"CA","postcode":"94105","country":"US","email":"ada@example.com","phone":"555-0100"},"shipping_address":{"first_name":"Ada","last_name":"Lovelace","address_1":"1 Market St","city":"San Francisco","state":"CA","postcode":"94105","country":"US"}}'
+
+curl -s -X POST https://shop.example/wp-json/wc/store/v1/cart/select-shipping-rate \
+  -H 'Content-Type: application/json' \
+  -H 'Cart-Token: <cart-token>' \
+  -H 'Nonce: <nonce>' \
+  -d '{"package_id":0,"rate_id":"flat_rate:1"}'
+
+curl -s -X POST https://shop.example/wp-json/wc/store/v1/checkout \
+  -H 'Content-Type: application/json' \
+  -H 'Cart-Token: <cart-token>' \
+  -H 'Nonce: <nonce>' \
+  -H 'X-Amboss-Agent: 1' \
+  -d '{"payment_method":"amboss","billing_address":{"first_name":"Ada","last_name":"Lovelace","address_1":"1 Market St","city":"San Francisco","state":"CA","postcode":"94105","country":"US","email":"ada@example.com","phone":"555-0100"},"shipping_address":{"first_name":"Ada","last_name":"Lovelace","address_1":"1 Market St","city":"San Francisco","state":"CA","postcode":"94105","country":"US"}}'
+```
+
+```json
+{
+  "payment_result": {
+    "payment_status": "success",
+    "payment_details": [
+      { "key": "result", "value": "success" },
+      { "key": "bolt11", "value": "lnbc1..." },
+      { "key": "payment_hash", "value": "..." },
+      { "key": "expires_at", "value": "2026-12-10T12:15:00+00:00" }
+    ],
+    "redirect_url": ""
+  }
+}
+```
+
+Simple products only. A variable product, or a product the agent policy rejects, fails the checkout and does not create an invoice. Human checkout is unchanged: the shopper is still redirected to Amboss, and that redirect still uses the order-received and order-pay URLs.
+
 ## Development
 
 ```bash

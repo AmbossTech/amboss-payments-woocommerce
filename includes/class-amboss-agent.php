@@ -29,6 +29,8 @@ final class Amboss_Agent {
 		add_action( self::CRON_HOOK, array( self::class, 'expire_orders' ) );
 		add_action( 'init', array( self::class, 'ensure_cron' ) );
 		add_action( 'woocommerce_admin_order_data_after_billing_address', array( self::class, 'admin_order_note' ) );
+		require_once __DIR__ . '/class-amboss-agent-admin.php';
+		Amboss_Agent_Order_List::register();
 	}
 
 	public static function activate(): void {
