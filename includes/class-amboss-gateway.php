@@ -24,9 +24,6 @@ class Amboss_Gateway extends WC_Payment_Gateway {
 	private const BTC_ASSET_TYPE        = 'BASE_ASSET';
 	private const USD_STABLECOIN_PREFIX = 'USD';
 
-	// The API maximum for asset invoices. The API default is 2 minutes.
-	private const STABLECOIN_EXPIRY_SECONDS = 240;
-
 	private const MAX_DISCOUNT_PERCENT = 100;
 
 	protected const OPTION_PAY_WITH_BITCOIN = 'pay_with_bitcoin';
@@ -282,12 +279,9 @@ class Amboss_Gateway extends WC_Payment_Gateway {
 			throw new RuntimeException( 'This wallet cannot take payments in a USD store.' );
 		}
 
-		$total       = wc_format_decimal( $order->get_total(), 2 );
-		$input       = $this->amount_input( $total, $order->get_currency() );
-		$sent_expiry = isset( $input['expires_in_seconds'] ) ? (int) $input['expires_in_seconds'] : $expires_in_seconds;
-		if ( ! isset( $input['expires_in_seconds'] ) ) {
-			$input['expires_in_seconds'] = $expires_in_seconds;
-		}
+		$total                       = wc_format_decimal( $order->get_total(), 2 );
+		$input                       = $this->amount_input( $total, $order->get_currency() );
+		$input['expires_in_seconds'] = $expires_in_seconds;
 
 		$input += array(
 			'wallet_id'       => $this->get_option( 'wallet_id' ),
@@ -328,7 +322,7 @@ class Amboss_Gateway extends WC_Payment_Gateway {
 
 		$expires_at = $transaction['expires_at'] ?? null;
 		if ( ! is_string( $expires_at ) || '' === $expires_at ) {
-			$expires_at = gmdate( 'c', time() + $sent_expiry );
+			$expires_at = gmdate( 'c', time() + $expires_in_seconds );
 		}
 
 		return array(
@@ -460,8 +454,7 @@ class Amboss_Gateway extends WC_Payment_Gateway {
 		}
 
 		return array(
-			'amount'             => Amboss_Amounts::to_minor_units( $total, (int) $asset['precision'] ),
-			'expires_in_seconds' => self::STABLECOIN_EXPIRY_SECONDS,
+			'amount' => Amboss_Amounts::to_minor_units( $total, (int) $asset['precision'] ),
 		);
 	}
 
