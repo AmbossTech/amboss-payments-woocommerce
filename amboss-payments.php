@@ -3,7 +3,7 @@
  * Plugin Name:          Amboss Payments for WooCommerce
  * Description:          Accept Bitcoin Lightning and Cash App payments through the Amboss hosted checkout.
  * x-release-please-start-version
- * Version:              0.1.1
+ * Version:              0.1.2
  * x-release-please-end
  * Requires at least:    6.4
  * Requires PHP:         7.4
@@ -17,7 +17,7 @@
 
 defined( 'ABSPATH' ) || exit;
 
-define( 'AMBOSS_VERSION', '0.1.1' ); // x-release-please-version
+define( 'AMBOSS_VERSION', '0.1.2' ); // x-release-please-version
 define( 'AMBOSS_PLUGIN_FILE', __FILE__ );
 
 require_once __DIR__ . '/includes/functions.php';

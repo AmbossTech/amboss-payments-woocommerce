@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.2](https://github.com/AmbossTech/amboss-payments-woocommerce/compare/v0.1.1...v0.1.2) (2026-12-18)
+
+
+### Bug Fixes
+
+* let the API set the stablecoin invoice expiry [AMB-3756] ([#15](https://github.com/AmbossTech/amboss-payments-woocommerce/issues/15)) ([ee88119](https://github.com/AmbossTech/amboss-payments-woocommerce/commit/ee88119562d32798401533e5c2c9c177721d0497))
+
 ## [0.1.1](https://github.com/AmbossTech/amboss-payments-woocommerce/compare/v0.1.0...v0.1.1) (2026-11-25)
 
 
