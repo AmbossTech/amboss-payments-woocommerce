@@ -24,8 +24,8 @@ class Amboss_Gateway extends WC_Payment_Gateway {
 	private const BTC_ASSET_TYPE        = 'BASE_ASSET';
 	private const USD_STABLECOIN_PREFIX = 'USD';
 
-	// The API maximum for asset invoices. The API default is 2 minutes.
-	private const STABLECOIN_EXPIRY_SECONDS = 240;
+	// The API caps asset invoices at 10 minutes, the oracle's price quote window.
+	private const MAX_ASSET_INVOICE_EXPIRY_SECONDS = 600;
 
 	private const MAX_DISCOUNT_PERCENT = 100;
 
@@ -282,12 +282,13 @@ class Amboss_Gateway extends WC_Payment_Gateway {
 			throw new RuntimeException( 'This wallet cannot take payments in a USD store.' );
 		}
 
-		$total       = wc_format_decimal( $order->get_total(), 2 );
-		$input       = $this->amount_input( $total, $order->get_currency() );
-		$sent_expiry = isset( $input['expires_in_seconds'] ) ? (int) $input['expires_in_seconds'] : $expires_in_seconds;
-		if ( ! isset( $input['expires_in_seconds'] ) ) {
-			$input['expires_in_seconds'] = $expires_in_seconds;
-		}
+		$invoice_expiry_seconds = self::BTC_ASSET_TYPE === $asset['type']
+			? $expires_in_seconds
+			: min( $expires_in_seconds, self::MAX_ASSET_INVOICE_EXPIRY_SECONDS );
+
+		$total                       = wc_format_decimal( $order->get_total(), 2 );
+		$input                       = $this->amount_input( $total, $order->get_currency() );
+		$input['expires_in_seconds'] = $invoice_expiry_seconds;
 
 		$input += array(
 			'wallet_id'       => $this->get_option( 'wallet_id' ),
@@ -328,7 +329,7 @@ class Amboss_Gateway extends WC_Payment_Gateway {
 
 		$expires_at = $transaction['expires_at'] ?? null;
 		if ( ! is_string( $expires_at ) || '' === $expires_at ) {
-			$expires_at = gmdate( 'c', time() + $sent_expiry );
+			$expires_at = gmdate( 'c', time() + $invoice_expiry_seconds );
 		}
 
 		return array(
@@ -460,8 +461,7 @@ class Amboss_Gateway extends WC_Payment_Gateway {
 		}
 
 		return array(
-			'amount'             => Amboss_Amounts::to_minor_units( $total, (int) $asset['precision'] ),
-			'expires_in_seconds' => self::STABLECOIN_EXPIRY_SECONDS,
+			'amount' => Amboss_Amounts::to_minor_units( $total, (int) $asset['precision'] ),
 		);
 	}
 
