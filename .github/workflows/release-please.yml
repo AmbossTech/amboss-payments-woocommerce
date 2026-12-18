@@ -46,3 +46,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$TAG" amboss-payments.zip --clobber
+
+      - name: Add install notes to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INSTALL_NOTES: |-
+            Download `amboss-payments.zip` and install it in WordPress: Plugins → Add New Plugin → Upload Plugin.
+
+            Setup guide: https://docs.amboss.tech/payments/woocommerce
+        run: |
+          body=$(gh release view "$TAG" --json body -q .body)
+          # A re-run must not add the notes twice.
+          if grep -qF 'amboss-payments.zip' <<<"$body"; then exit 0; fi
+          gh release edit "$TAG" --notes "$body"$'\n\n'"$INSTALL_NOTES"
