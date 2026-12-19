@@ -25,6 +25,11 @@ final class Amboss_Client {
 		payment { transaction { create_receive(input: $input) { id status payment_request payment_hash expires_at amount { full_amount } } } }
 	}';
 
+	// Payments: Read. Used when a webhook is missing or not configured.
+	private const GET_TRANSACTION = 'query GetTransaction($id: String!) {
+		payment { transaction { find_one(id: $id) { id status direction wallet_id } } }
+	}';
+
 	private string $api_url;
 	private string $api_key;
 
@@ -68,6 +73,15 @@ final class Amboss_Client {
 	public function create_invoice( array $input ): array {
 		$data = $this->request( self::CREATE_INVOICE, array( 'input' => $input ) );
 		return $data['payment']['transaction']['create_receive'];
+	}
+
+	/**
+	 * @return array{id: string, status: string, direction: string, wallet_id: string}|null
+	 */
+	public function find_one( string $transaction_id ): ?array {
+		$data        = $this->request( self::GET_TRANSACTION, array( 'id' => $transaction_id ) );
+		$transaction = $data['payment']['transaction']['find_one'] ?? null;
+		return is_array( $transaction ) ? $transaction : null;
 	}
 
 	/**

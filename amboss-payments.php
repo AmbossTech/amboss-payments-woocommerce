@@ -49,8 +49,10 @@ add_action(
 		require_once __DIR__ . '/includes/class-amboss-gateway.php';
 		require_once __DIR__ . '/includes/class-amboss-cash-app-gateway.php';
 		require_once __DIR__ . '/includes/class-amboss-webhook.php';
+		require_once __DIR__ . '/includes/class-amboss-reconcile.php';
 		require_once __DIR__ . '/includes/class-amboss-discount.php';
 		Amboss_Agent::register();
+		Amboss_Reconcile::register();
 
 		add_filter(
 			'woocommerce_payment_gateways',
@@ -75,7 +77,9 @@ register_activation_hook(
 		require_once __DIR__ . '/includes/class-amboss-amounts.php';
 		require_once __DIR__ . '/includes/class-amboss-agent-api.php';
 		require_once __DIR__ . '/includes/class-amboss-agent.php';
+		require_once __DIR__ . '/includes/class-amboss-reconcile.php';
 		Amboss_Agent::activate();
+		Amboss_Reconcile::activate();
 	}
 );
 
@@ -88,7 +92,9 @@ register_deactivation_hook(
 			require_once __DIR__ . '/includes/class-amboss-agent-api.php';
 			require_once __DIR__ . '/includes/class-amboss-agent.php';
 		}
+		require_once __DIR__ . '/includes/class-amboss-reconcile.php';
 		Amboss_Agent::deactivate();
+		Amboss_Reconcile::deactivate();
 	}
 );
 
