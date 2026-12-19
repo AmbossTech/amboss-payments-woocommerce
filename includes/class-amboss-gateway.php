@@ -125,7 +125,7 @@ class Amboss_Gateway extends WC_Payment_Gateway {
 				'type'        => 'password',
 				'description' => sprintf(
 					/* translators: 1: link to the webhook page, 2: webhook URL */
-					__( 'Webhooks tell this store when an order is paid. In the Amboss dashboard, %1$s. In "URL", paste this URL: %2$s Under "Event Types", click "Select all". Click "Create Endpoint", then copy the "Signing secret" and paste it here. The secret shows only one time.', 'amboss-payments' ),
+					__( 'Optional. Webhooks tell this store when an order is paid. Leave this blank if this store has no webhook endpoint, or if a platform router forwards payments. Without a secret the store still confirms a paid order on the thank-you page and with a scheduled check, using Payments: Read. Incoming webhook requests are rejected until a secret is saved. To use webhooks, in the Amboss dashboard %1$s. In "URL", paste this URL: %2$s Under "Event Types", click "Select all". Click "Create Endpoint", then copy the "Signing secret" and paste it here. The secret shows only one time.', 'amboss-payments' ),
 					$this->dashboard_link( 'webhooks/create', __( 'create a webhook endpoint', 'amboss-payments' ) ),
 					'<code>' . esc_html( rest_url( Amboss_Webhook::ROUTE_NAMESPACE . Amboss_Webhook::ROUTE ) ) . '</code>'
 				),
@@ -250,6 +250,23 @@ class Amboss_Gateway extends WC_Payment_Gateway {
 
 	public function webhook_secret(): string {
 		return (string) $this->get_option( 'webhook_secret' );
+	}
+
+	public function wallet_id(): string {
+		return (string) $this->get_option( 'wallet_id' );
+	}
+
+	/**
+	 * Looks up one transaction with Payments: Read.
+	 *
+	 * @return array{id: string, status: string, direction: string, wallet_id: string}|null
+	 */
+	public function find_transaction( string $transaction_id ): ?array {
+		if ( '' === $transaction_id || '' === $this->get_option( 'api_key' ) ) {
+			return null;
+		}
+
+		return $this->client()->find_one( $transaction_id );
 	}
 
 	/**
@@ -483,9 +500,12 @@ class Amboss_Gateway extends WC_Payment_Gateway {
 	}
 
 	private function is_configured(): bool {
-		return '' !== $this->get_option( 'api_key' )
-			&& '' !== $this->get_option( 'wallet_id' )
-			&& '' !== $this->get_option( 'webhook_secret' );
+		return amboss_settings_are_configured(
+			array(
+				'api_key'   => $this->get_option( 'api_key' ),
+				'wallet_id' => $this->get_option( 'wallet_id' ),
+			)
+		);
 	}
 
 	private function is_usd_store(): bool {

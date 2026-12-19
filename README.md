@@ -5,14 +5,14 @@ WooCommerce payment gateway that sends customers to the Amboss hosted checkout t
 ## How it works
 
 1. At checkout the plugin calls `create_receive` with a `checkout` input and redirects the customer to the checkout URL.
-2. Amboss sends a signed webhook when the payment completes, fails or expires.
-3. The plugin verifies the signature, checks the amount and asset, and marks the order paid.
+2. Amboss sends a signed webhook when the payment completes, fails or expires. The plugin checks the signature and that `wallet_id` matches this store.
+3. If the webhook is late or no webhook secret is saved, the thank-you page and a scheduled check look up `payment.transaction.find_one` with Payments: Read and mark the order paid. A polled `EXPIRED` status does not fail the order, because a late payment can still settle. A signed `payment.expired` webhook still marks a pending order failed.
 
 ## Setup
 
 Before you start:
 
-- The store must use HTTPS and be reachable from the internet. The API rejects non-HTTPS return URLs, and Amboss must be able to send webhooks to the store.
+- The store must use HTTPS. The API rejects non-HTTPS return URLs. Webhooks also need the store to be reachable from the internet.
 - The store currency must be USD.
 
 ### 1. Install the plugin
@@ -55,7 +55,9 @@ All the next steps use the left sidebar of this environment.
 8. In WooCommerce, paste the key into **API key**.
 9. In Amboss, select **I've saved my API key somewhere safe**, then click **Done**.
 
-### 5. Create the webhook
+### 5. Create the webhook (optional)
+
+A webhook is the fastest way to mark an order paid. You can skip this step: with the API key and wallet ID saved, the store confirms payment when the customer returns to the thank-you page, and a scheduled check looks up recent pending orders. Leave **Webhook secret** blank in that case. The webhook URL still rejects unsigned requests.
 
 1. In WooCommerce, copy the webhook URL from the **Webhook secret** help text. It ends in `/wp-json/amboss/v1/webhook`.
 2. In Amboss, in the sidebar, click **Webhooks**, then click **New endpoint**.
@@ -87,7 +89,7 @@ For a USD stablecoin wallet, the plugin sends the exact order total in the asset
 
 Turn on **Let AI agents buy from this store** on the Bitcoin Lightning settings page. The box is off until you do. While it is off, `/.well-known/amboss-agent` and `/wp-json/amboss-agent/v1` answer HTTP 404.
 
-No new API key, wallet, or secret. The plugin writes an L402 signing secret into `wp_options` the first time you enable the box. Agents pay the same Amboss wallet, and the existing webhook still marks the order paid.
+No new API key, wallet, or secret. The plugin writes an L402 signing secret into `wp_options` the first time you enable the box. Agents pay the same Amboss wallet. The webhook, the thank-you lookup, or the scheduled check marks the order paid.
 
 With the box on:
 
@@ -111,7 +113,7 @@ curl -s -X POST https://shop.example/wp-json/amboss-agent/v1/checkout \
   -H 'Authorization: L402 <macaroon>:<hex-preimage>'
 ```
 
-The Amboss discount, when you set one, applies to these orders too. The store still has to be USD, and the API key, wallet, and webhook from the steps above still have to be in place.
+The Amboss discount, when you set one, applies to these orders too. The store still has to be USD, and the API key and wallet from the steps above still have to be in place.
 
 ## Development
 

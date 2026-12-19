@@ -26,6 +26,12 @@ final class Amboss_Webhook {
 			return new WP_REST_Response( array( 'error' => 'gateway_unavailable' ), 503 );
 		}
 
+		// A blank secret means this store confirms payments by looking them up.
+		// Never accept an unsigned webhook in that mode.
+		if ( '' === $gateway->webhook_secret() ) {
+			return new WP_REST_Response( array( 'error' => 'missing_secret' ), 401 );
+		}
+
 		try {
 			$event = amboss_verify_webhook(
 				$gateway->webhook_secret(),
@@ -38,7 +44,19 @@ final class Amboss_Webhook {
 			return new WP_REST_Response( array( 'error' => $error->getMessage() ), 401 );
 		}
 
-		$data     = $event['data'] ?? array();
+		$data = $event['data'] ?? array();
+		if ( ! is_array( $data ) ) {
+			$data = array();
+		}
+
+		// A platform router can forward another merchant's event. wallet_id is
+		// on the envelope; ignore a mismatch before the order is loaded so a
+		// colliding wc_order_id cannot change this store's order.
+		$payload_wallet_id = $event['wallet_id'] ?? ( $data['wallet_id'] ?? '' );
+		if ( ! amboss_wallet_ids_match( $gateway->wallet_id(), $payload_wallet_id ) ) {
+			return new WP_REST_Response( array( 'status' => 'ignored' ), 200 );
+		}
+
 		$order_id = (int) ( $data['metadata']['wc_order_id'] ?? 0 );
 		$order    = $order_id ? wc_get_order( $order_id ) : false;
 
@@ -51,35 +69,36 @@ final class Amboss_Webhook {
 		}
 
 		$event_type = (string) ( $event['event_type'] ?? '' );
-		if ( class_exists( 'Amboss_Agent' ) && 'yes' === $order->get_meta( Amboss_Agent::META_AGENT ) ) {
-			// An agent order can also be completed by an L402 replay or cancelled by
-			// the expiry sweep. All three take the same lock.
-			$order_id = $order->get_id();
-			$applied  = Amboss_Lock::run(
-				Amboss_Lock::order_key( $order_id ),
-				static function () use ( $order_id, $event_type, $data ): void {
-					$fresh = Amboss_Lock::fresh_order( $order_id );
-					if ( null !== $fresh ) {
-						self::apply_event( $fresh, $event_type, $data );
-					}
-				}
-			);
-			if ( ! $applied ) {
-				return new WP_REST_Response( array( 'error' => 'busy' ), 503 );
-			}
-
-			return new WP_REST_Response( array( 'status' => 'ok' ), 200 );
+		$applied    = self::apply_to_order( $order->get_id(), $event_type, $data );
+		if ( ! $applied ) {
+			return new WP_REST_Response( array( 'error' => 'busy' ), 503 );
 		}
-
-		self::apply_event( $order, $event_type, $data );
 
 		return new WP_REST_Response( array( 'status' => 'ok' ), 200 );
 	}
 
 	/**
+	 * Applies a payment event under the order lock. Webhooks, the thank-you
+	 * page and the pending-order sweep all use this path.
+	 *
 	 * @param array<string, mixed> $data
 	 */
-	private static function apply_event( WC_Order $order, string $event_type, array $data ): void {
+	public static function apply_to_order( int $order_id, string $event_type, array $data ): bool {
+		return Amboss_Lock::run(
+			Amboss_Lock::order_key( $order_id ),
+			static function () use ( $order_id, $event_type, $data ): void {
+				$fresh = Amboss_Lock::fresh_order( $order_id );
+				if ( null !== $fresh ) {
+					self::apply_event( $fresh, $event_type, $data );
+				}
+			}
+		);
+	}
+
+	/**
+	 * @param array<string, mixed> $data
+	 */
+	public static function apply_event( WC_Order $order, string $event_type, array $data ): void {
 		$transaction_id = (string) ( $data['id'] ?? '' );
 		$is_current     = $order->get_meta( Amboss_Gateway::META_TRANSACTION_ID ) === $transaction_id;
 
@@ -99,6 +118,7 @@ final class Amboss_Webhook {
 	 * @param array<string, mixed> $data
 	 */
 	private static function complete( WC_Order $order, string $transaction_id, bool $is_current, array $data ): void {
+		unset( $data );
 		if ( $order->is_paid() ) {
 			if ( class_exists( 'Amboss_Agent' ) ) {
 				Amboss_Agent::tag_paid_order( $order );
