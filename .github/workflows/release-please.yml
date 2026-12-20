@@ -50,6 +50,7 @@ jobs:
       - name: Add install notes to the release
         env:
           GH_TOKEN: ${{ github.token }}
+          INSTALL_NOTES_MARKER: '<!-- wordpress-install-notes -->'
           INSTALL_NOTES: |-
             Download `amboss-payments.zip` and install it in WordPress: Plugins → Add New Plugin → Upload Plugin.
 
@@ -57,5 +58,5 @@ jobs:
         run: |
           body=$(gh release view "$TAG" --json body -q .body)
           # A re-run must not add the notes twice.
-          if grep -qF 'amboss-payments.zip' <<<"$body"; then exit 0; fi
-          gh release edit "$TAG" --notes "$body"$'\n\n'"$INSTALL_NOTES"
+          if grep -qF "$INSTALL_NOTES_MARKER" <<<"$body"; then exit 0; fi
+          gh release edit "$TAG" --notes "$body"$'\n\n'"$INSTALL_NOTES_MARKER"$'\n'"$INSTALL_NOTES"
